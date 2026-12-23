@@ -30,7 +30,7 @@ set(EXECUTABLE_NAME "sdat2img-cpp-${ARCH}-${BUILD_TYPE}")
 # Add the target
 add_executable(${EXECUTABLE_NAME} sdat2img.cpp)
 
-# For std::thread
+# For std::thread and std::async
 find_package(Threads REQUIRED)
 target_link_libraries(${EXECUTABLE_NAME} Threads::Threads)
 

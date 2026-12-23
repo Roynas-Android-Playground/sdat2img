@@ -20,12 +20,14 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -403,7 +405,9 @@ public:
   // shares the blocks instead on filesystems with reflinks (btrfs, XFS).
   // Returns the bytes copied, and leaves the rest to the caller: either this
   // isn't supported here, or read()/write() will report the actual error.
-  FileSizeT copyFrom(InputFile &input, FileSizeT offset, FileSizeT size) {
+  FileSizeT copyFrom([[maybe_unused]] InputFile &input,
+                     [[maybe_unused]] FileSizeT offset,
+                     [[maybe_unused]] FileSizeT size) {
     FileSizeT done = 0;
 #ifdef HAVE_COPY_FILE_RANGE
     constexpr FileSizeT kMaxChunk = 1024 * 1024 * 1024;
@@ -740,6 +744,9 @@ bool isBrotli(const std::filesystem::path &path) {
 // Catch a wrong or truncated file before touching the output
 void checkNewDataSize(const std::filesystem::path &path,
                       const std::vector<TransferList::ByteSegments> &ranges) {
+  if (unlikely(!std::filesystem::exists(path))) {
+    throw IOException(path, "find");
+  }
   if (isBrotli(path)) {
 #ifdef HAVE_BROTLI
     return; // The size is only known after decompressing
@@ -749,7 +756,7 @@ void checkNewDataSize(const std::filesystem::path &path,
 #endif
   }
   if (!std::filesystem::is_regular_file(path)) {
-    return; // A pipe, or missing. Reading it will tell
+    return; // A pipe, for example. Reading it will tell
   }
   const auto actual = static_cast<FileSizeT>(std::filesystem::file_size(path));
   FileSizeT expected = 0;
@@ -780,88 +787,45 @@ void checkNewDataSize(const std::filesystem::path &path,
   std::cout << "If you are lazy, then just provide directory and filename, I "
                "will try to auto detect them."
             << std::endl;
+  std::cout << "Or only the directory to convert every partition in it, or "
+               "several names like system,vendor,product."
+            << std::endl;
   exit(EXIT_SUCCESS);
 }
 
-int main(int argc, const char *argv[]) {
-  std::filesystem::path transfer_list_file, new_dat_file, output_img;
-  std::error_code ec;
+// A transfer list and data file pair, and the image to make from them
+class Partition {
+public:
+  Partition(std::filesystem::path transfer_list_file,
+            std::filesystem::path new_dat_file,
+            std::filesystem::path output_img)
+      : transfer_list_file(std::move(transfer_list_file)),
+        new_dat_file(std::move(new_dat_file)),
+        output_img(std::move(output_img)) {}
 
-  if (argc != 4 && argc != 3) {
-    usage(argv[0]);
-  }
-
-  // Scheme 1. The user provides all files
-  if (std::filesystem::is_regular_file(argv[1], ec)) {
-    transfer_list_file = argv[1];
-    new_dat_file = argv[2];
-    if (argc == 3) {
-      output_img = DEFAULT_OUTPUT;
-    } else {
-      output_img = argv[3];
-    }
-  }
-
-  // Scheme 2. The user provides a directory and filename
-  else if (const std::filesystem::path dirObj = argv[1];
-           std::filesystem::is_directory(dirObj)) {
-    const std::string commonPrefix = argv[2];
-    transfer_list_file = dirObj / (commonPrefix + ".transfer.list");
-    new_dat_file = dirObj / (commonPrefix + ".new.dat");
+  // Guess the file names from the directory and the partition name
+  Partition(const std::filesystem::path &directory, const std::string &name)
+      : Partition(directory / (name + ".transfer.list"),
+                  directory / (name + ".new.dat"),
+                  directory / (name + ".img")) {
     if (!std::filesystem::exists(new_dat_file)) {
-      new_dat_file = dirObj / (commonPrefix + ".new.dat.br");
-    }
-    if (argc == 3) {
-      output_img = dirObj / (commonPrefix + ".img");
-    } else {
-      output_img = argv[3];
+      new_dat_file += ".br";
     }
   }
 
-  // Else, invalid arguments
-  else {
-    usage(argv[0]);
-  }
-
-  TransferList tlist;
-  std::vector<TransferList::ByteSegments> ranges;
-
-  try {
-    tlist.parse(transfer_list_file);
-    ranges = tlist.newRanges();
+  // Check whatever can be checked without writing anything
+  void prepare() {
+    TransferList transfer_list;
+    transfer_list.parse(transfer_list_file);
+    ranges = transfer_list.newRanges();
+    image_size = transfer_list.max() * BLOCK_SIZE;
     checkNewDataSize(new_dat_file, ranges);
-  } catch (const std::exception &e) {
-    std::cerr << "Error: " << e.what() << std::endl;
-    return EXIT_FAILURE;
+    std::cout << "New file size: " << image_size << " bytes" << std::endl;
   }
 
-  if (std::filesystem::exists(output_img, ec)) {
-    std::cerr << "Error: The output file " << output_img << " already exists."
-              << std::endl;
-
-    std::cout << "Do you want to overwrite it? (y/N): ";
-    std::string answer;
-    std::cin >> answer;
-    if (answer != "y" && answer != "Y") {
-      std::cerr << "Aborting..." << std::endl;
-      return EXIT_FAILURE;
-    } else {
-      std::filesystem::remove(output_img, ec);
-      if (ec) {
-        std::cerr << "Error: Could not remove file " << output_img << ": "
-                  << ec.message() << std::endl;
-        return EXIT_FAILURE;
-      }
-    }
-  }
-
-  // Calculate total number of blocks
-  const FileSizeT max_file_size = tlist.max() * BLOCK_SIZE;
-  std::cout << "New file size: " << max_file_size << " bytes" << std::endl;
-
-  try {
+  void convert() const {
     InputFile input(new_dat_file);
-    OutputImage image(output_img, max_file_size);
+    OutputImage image(output_img, image_size);
     try {
 #ifdef HAVE_BROTLI
       if (isBrotli(new_dat_file)) {
@@ -876,11 +840,153 @@ int main(int argc, const char *argv[]) {
       image.discard();
       throw;
     }
+  }
+
+  void setOutput(const std::filesystem::path &path) { output_img = path; }
+  [[nodiscard]] const std::filesystem::path &output() const noexcept {
+    return output_img;
+  }
+
+private:
+  std::filesystem::path transfer_list_file, new_dat_file, output_img;
+  std::vector<TransferList::ByteSegments> ranges;
+  FileSizeT image_size = 0;
+};
+
+// Names of the partitions which have a transfer list in the directory
+std::set<std::string> findPartitions(const std::filesystem::path &directory) {
+  constexpr std::string_view kSuffix = ".transfer.list";
+  std::set<std::string> names;
+  for (const auto &entry : std::filesystem::directory_iterator(directory)) {
+    const std::string name = entry.path().filename().string();
+    if (name.size() > kSuffix.size() &&
+        name.compare(name.size() - kSuffix.size(), kSuffix.size(), kSuffix) ==
+            0) {
+      names.emplace(name.substr(0, name.size() - kSuffix.size()));
+    }
+  }
+  if (names.empty()) {
+    throw std::runtime_error("No transfer list found in " + directory.string());
+  }
+  return names;
+}
+
+std::vector<Partition> parseArguments(int argc, const char *argv[]) {
+  std::vector<Partition> partitions;
+  std::error_code ec;
+
+  if (argc < 2 || argc > 4) {
+    usage(argv[0]);
+  }
+
+  // Scheme 1. The user provides all files
+  if (argc > 2 && std::filesystem::is_regular_file(argv[1], ec)) {
+    partitions.emplace_back(argv[1], argv[2],
+                            argc == 4 ? argv[3] : DEFAULT_OUTPUT);
+  }
+
+  // Scheme 2. The user provides a directory, and maybe partition names
+  else if (const std::filesystem::path directory = argv[1];
+           std::filesystem::is_directory(directory, ec)) {
+    std::set<std::string> names;
+    if (argc == 2) {
+      names = findPartitions(directory);
+    } else {
+      const auto list = split(argv[2], ',');
+      names.insert(list.begin(), list.end());
+    }
+    if (names.empty()) {
+      usage(argv[0]);
+    }
+    for (const auto &name : names) {
+      partitions.emplace_back(directory, name);
+    }
+    if (argc == 4) {
+      // One output can't hold several images
+      if (partitions.size() != 1) {
+        usage(argv[0]);
+      }
+      partitions.front().setOutput(argv[3]);
+    }
+  }
+
+  // Else, invalid arguments
+  else {
+    usage(argv[0]);
+  }
+  return partitions;
+}
+
+// Returns false if the user wants to keep any of the existing images
+bool confirmOverwrite(const std::vector<Partition> &partitions) {
+  std::vector<std::filesystem::path> existing;
+  std::error_code ec;
+
+  for (const auto &partition : partitions) {
+    if (!std::filesystem::exists(partition.output(), ec)) {
+      continue;
+    }
+    std::cerr << "Error: The output file " << partition.output()
+              << " already exists." << std::endl;
+
+    std::cout << "Do you want to overwrite it? (y/N): ";
+    std::string answer;
+    std::cin >> answer;
+    if (answer != "y" && answer != "Y") {
+      std::cerr << "Aborting..." << std::endl;
+      return false;
+    }
+    existing.emplace_back(partition.output());
+  }
+
+  // Only remove them once everything has been answered
+  for (const auto &path : existing) {
+    std::filesystem::remove(path, ec);
+    if (ec) {
+      std::cerr << "Error: Could not remove file " << path << ": "
+                << ec.message() << std::endl;
+      return false;
+    }
+  }
+  return true;
+}
+
+int main(int argc, const char *argv[]) {
+  std::vector<Partition> partitions;
+
+  try {
+    partitions = parseArguments(argc, argv);
+    for (auto &partition : partitions) {
+      partition.prepare();
+    }
   } catch (const std::exception &e) {
     std::cerr << "Error: " << e.what() << std::endl;
     return EXIT_FAILURE;
   }
-  std::cout << "Done! Output image: " << output_img << std::endl;
 
-  return 0;
+  if (!confirmOverwrite(partitions)) {
+    return EXIT_FAILURE;
+  }
+
+  // A brotli stream can only be decoded by one thread, but every partition has
+  // its own.
+  std::vector<std::future<void>> jobs;
+  for (const auto &partition : partitions) {
+    jobs.emplace_back(
+        std::async(std::launch::async, &Partition::convert, &partition));
+  }
+
+  int status = EXIT_SUCCESS;
+  for (size_t i = 0; i < jobs.size(); ++i) {
+    try {
+      jobs[i].get();
+      std::cout << "Done! Output image: " << partitions[i].output()
+                << std::endl;
+    } catch (const std::exception &e) {
+      std::cerr << "Error: " << partitions[i].output() << ": " << e.what()
+                << std::endl;
+      status = EXIT_FAILURE;
+    }
+  }
+  return status;
 }

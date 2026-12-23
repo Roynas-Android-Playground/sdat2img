@@ -27,6 +27,12 @@ Or for lazy people:
 
 The program guesses the file names from the supplied directory and acts same as the first usage.
 
+Or for even lazier people, every partition at once:
+```
+./sdat2img <directory/to/extracted> [partition_name,partition_name,...]
+```
+Each partition gets its own thread, and is written to `<directory/to/extracted>/<partition_name>.img`. Without names, it converts every `*.transfer.list` it finds.
+
 ## Example
 This is a simple example on a Linux system: 
 ```
@@ -39,6 +45,12 @@ This is a simple example on a Linux system:
 ~$ ./sdat2img LineageExtracted/ system
 ```
 Where LineageExtracted/ contains `system.new.dat(.br)` `system.transfer.list` and it would output to LineageExtracted/system.img (as inferred)
+
+- OR
+
+```
+~$ ./sdat2img LineageExtracted/ system,vendor,product
+```
 
 ## Performance and comparison with Python implementation
 - Python: 150 lines
