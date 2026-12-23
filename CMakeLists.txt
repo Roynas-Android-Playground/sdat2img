@@ -14,6 +14,11 @@ else()
     set(ARCH "x86")
 endif()
 
+# A plain "cmake .." would otherwise compile without any -O flag
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
+endif()
+
 # Detect the build type
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(BUILD_TYPE "debug")
@@ -29,7 +34,7 @@ add_executable(${EXECUTABLE_NAME} sdat2img.cpp)
 find_package(Brotli)
 if (Brotli_FOUND)
     message(STATUS "Brotli found")
-    add_compile_definitions(${EXECUTABLE_NAME} -DHAVE_BROTLI)
+    target_compile_definitions(${EXECUTABLE_NAME} PRIVATE HAVE_BROTLI)
     target_link_libraries(${EXECUTABLE_NAME} Brotli::decoder)
 endif()
 
