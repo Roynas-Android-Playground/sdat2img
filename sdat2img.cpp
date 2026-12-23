@@ -10,21 +10,28 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <new>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -533,9 +540,214 @@ void copyRanges(InputFile &input, OutputImage &image,
   }
 }
 
+#ifdef HAVE_BROTLI
+
+// Spreads a contiguous stream of data over the ranges of the image
+class RangeWriter {
+public:
+  RangeWriter(OutputImage &image,
+              const std::vector<TransferList::ByteSegments> &ranges)
+      : image(image), range(ranges.begin()), last(ranges.end()) {}
+
+  void write(const uint8_t *data, size_t size) {
+    while (size > 0 && range != last) {
+      const FileSizeT room = range->size() * BLOCK_SIZE - filled;
+      const auto chunk =
+          static_cast<size_t>(std::min(room, static_cast<FileSizeT>(size)));
+      image.write(data, chunk, range->begin() * BLOCK_SIZE + filled);
+      data += chunk;
+      size -= chunk;
+      filled += static_cast<FileSizeT>(chunk);
+      if (filled == range->size() * BLOCK_SIZE) {
+        ++range;
+        filled = 0;
+      }
+    }
+    extra += size;
+  }
+
+  // Whether every range has been filled
+  [[nodiscard]] bool done() const noexcept { return range == last; }
+  // Bytes that had no range to go to
+  [[nodiscard]] size_t extraBytes() const noexcept { return extra; }
+
+private:
+  OutputImage &image;
+  std::vector<TransferList::ByteSegments>::const_iterator range, last;
+  FileSizeT filled = 0;
+  size_t extra = 0;
+};
+
+// Writes on its own thread, so that decoding rarely has to wait for the disk
+class BackgroundWriter {
+public:
+  explicit BackgroundWriter(RangeWriter &writer) : writer(writer) {
+    for (auto &buffer : buffers) {
+      buffer.data.resize(IO_BUFFER_SIZE);
+    }
+    thread = std::thread(&BackgroundWriter::run, this);
+  }
+  ~BackgroundWriter() { stop(); }
+  BackgroundWriter(const BackgroundWriter &) = delete;
+  BackgroundWriter &operator=(const BackgroundWriter &) = delete;
+
+  // Get a free buffer of IO_BUFFER_SIZE. Throws if a previous write failed.
+  uint8_t *acquire() {
+    std::unique_lock<std::mutex> lock(mutex);
+    changed.wait(lock, [this] { return queued < buffers.size() || error; });
+    if (unlikely(error != nullptr)) {
+      std::rethrow_exception(error);
+    }
+    return buffers[head].data.data();
+  }
+
+  // Queue the acquired buffer for writing
+  void submit(size_t size) {
+    {
+      const std::lock_guard<std::mutex> lock(mutex);
+      buffers[head].size = size;
+      head = (head + 1) % buffers.size();
+      ++queued;
+    }
+    changed.notify_all();
+  }
+
+  // Wait for everything to be written. Throws if that failed.
+  void finish() {
+    stop();
+    if (unlikely(error != nullptr)) {
+      std::rethrow_exception(error);
+    }
+  }
+
+private:
+  struct Buffer {
+    std::vector<uint8_t> data;
+    size_t size = 0;
+  };
+
+  void stop() {
+    {
+      const std::lock_guard<std::mutex> lock(mutex);
+      stopping = true;
+    }
+    changed.notify_all();
+    if (thread.joinable()) {
+      thread.join();
+    }
+  }
+
+  void run() {
+    for (size_t tail = 0;; tail = (tail + 1) % buffers.size()) {
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock, [this] { return queued > 0 || stopping; });
+        if (queued == 0) {
+          return;
+        }
+      }
+      std::exception_ptr failure;
+      try {
+        writer.write(buffers[tail].data.data(), buffers[tail].size);
+      } catch (...) {
+        failure = std::current_exception();
+      }
+      {
+        const std::lock_guard<std::mutex> lock(mutex);
+        --queued;
+        error = failure;
+      }
+      changed.notify_all();
+      if (unlikely(failure != nullptr)) {
+        return;
+      }
+    }
+  }
+
+  RangeWriter &writer;
+  std::array<Buffer, 4> buffers;
+  size_t head = 0;
+  size_t queued = 0;
+  bool stopping = false;
+  std::exception_ptr error;
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::thread thread;
+};
+
+// Fill the ranges from a brotli compressed new data file
+void decompressRanges(InputFile &input, OutputImage &image,
+                      const std::vector<TransferList::ByteSegments> &ranges) {
+  const std::unique_ptr<BrotliDecoderState,
+                        decltype(&BrotliDecoderDestroyInstance)>
+      state(BrotliDecoderCreateInstance(nullptr, nullptr, nullptr),
+            &BrotliDecoderDestroyInstance);
+  if (unlikely(!state)) {
+    throw std::bad_alloc();
+  }
+
+  RangeWriter writer(image, ranges);
+  BackgroundWriter background(writer);
+  std::vector<uint8_t> compressed(IO_BUFFER_SIZE);
+  size_t available_in = 0;
+  const uint8_t *next_in = nullptr;
+  BrotliDecoderResult result = BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT;
+
+  while (result != BROTLI_DECODER_RESULT_SUCCESS) {
+    uint8_t *next_out = background.acquire();
+    size_t available_out = IO_BUFFER_SIZE;
+
+    do {
+      if (result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT) {
+        next_in = compressed.data();
+        available_in = input.read(compressed.data(), compressed.size());
+        if (unlikely(available_in == 0)) {
+          throw std::runtime_error("Brotli data is truncated");
+        }
+      }
+      result =
+          BrotliDecoderDecompressStream(state.get(), &available_in, &next_in,
+                                        &available_out, &next_out, nullptr);
+    } while (result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT);
+
+    if (unlikely(result == BROTLI_DECODER_RESULT_ERROR)) {
+      throw std::runtime_error(
+          std::string("Brotli data is corrupted: ") +
+          BrotliDecoderErrorString(BrotliDecoderGetErrorCode(state.get())));
+    }
+    background.submit(IO_BUFFER_SIZE - available_out);
+  }
+  background.finish();
+
+  if (unlikely(!writer.done())) {
+    throw std::runtime_error(
+        "New data file is shorter than what the transfer list needs");
+  }
+  if (unlikely(writer.extraBytes() > 0)) {
+    std::cerr << "Warning: Ignored " << writer.extraBytes()
+              << " extra bytes of new data. Is this the right transfer list?"
+              << std::endl;
+  }
+}
+
+#endif // HAVE_BROTLI
+
+// The same check as what the brotli executable does
+bool isBrotli(const std::filesystem::path &path) {
+  return path.extension() == ".br";
+}
+
 // Catch a wrong or truncated file before touching the output
 void checkNewDataSize(const std::filesystem::path &path,
                       const std::vector<TransferList::ByteSegments> &ranges) {
+  if (isBrotli(path)) {
+#ifdef HAVE_BROTLI
+    return; // The size is only known after decompressing
+#else
+    throw std::runtime_error("Built without brotli, decompress it first: " +
+                             path.string());
+#endif
+  }
   if (!std::filesystem::is_regular_file(path)) {
     return; // A pipe, or missing. Reading it will tell
   }
@@ -570,104 +782,6 @@ void checkNewDataSize(const std::filesystem::path &path,
             << std::endl;
   exit(EXIT_SUCCESS);
 }
-
-#ifdef HAVE_BROTLI
-
-class BrotliManager {
-public:
-  BrotliManager(const std::filesystem::path &input_file)
-      : file_path(input_file) {}
-
-  bool isValidBrotli() const {
-    // TODO: Check actual, for now we are doing the same as the brotli
-    // executable does Checking the br file extension.
-    return file_path.filename().extension() == ".br";
-  }
-  bool decompress(const std::filesystem::path &output_file) const {
-    // Open the input file in binary mode
-    std::ifstream file(file_path, std::ios::binary | std::ios::ate);
-
-    if (unlikely(!file.is_open())) {
-      std::cerr << "Error opening input file: " << file_path << std::endl;
-      return false;
-    }
-
-    // Get the size of the file and read the content
-    std::ifstream::pos_type file_size = file.tellg();
-    file.seekg(0, std::ios::beg);
-
-    std::vector<uint8_t> compressed_data(file_size);
-    file.read(reinterpret_cast<char *>(compressed_data.data()), file_size);
-
-    if (unlikely(!file)) {
-      std::cerr << "Error reading input file: " << file_path << std::endl;
-      return false;
-    }
-
-    // Initialize the Brotli decoder
-    BrotliDecoderState *state =
-        BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
-    if (unlikely(!state)) {
-      std::cerr << "Error creating Brotli decoder state." << std::endl;
-      return false;
-    }
-
-    // Prepare output file
-    std::ofstream output(output_file, std::ios::binary);
-    if (unlikely(!output.is_open())) {
-      std::cerr << "Error opening output file: " << output_file << std::endl;
-      BrotliDecoderDestroyInstance(state);
-      return false;
-    }
-
-    // Decompression buffer
-    const size_t kBufferSize = 4096;
-    std::vector<uint8_t> output_buffer(kBufferSize);
-
-    size_t input_pos = 0;
-    size_t available_out = kBufferSize;
-    uint8_t *output_ptr = output_buffer.data();
-
-    // Decompress the data
-    BrotliDecoderResult result = BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT;
-
-    while (result != BROTLI_DECODER_RESULT_SUCCESS &&
-           result != BROTLI_DECODER_RESULT_ERROR) {
-      size_t available_in = compressed_data.size() - input_pos;
-      const uint8_t *next_in = compressed_data.data() + input_pos;
-      result = BrotliDecoderDecompressStream(
-          state, &available_in, &next_in, &available_out, &output_ptr, nullptr);
-
-      // Write the decompressed data to the output file
-      if (output_ptr != output_buffer.data()) {
-        output.write(reinterpret_cast<char *>(output_buffer.data()),
-                     kBufferSize - available_out);
-        available_out = kBufferSize;
-        output_ptr = output_buffer.data();
-      }
-
-      // Move the input position
-      input_pos += (compressed_data.size() - available_in - input_pos);
-    }
-
-    // Final check for success
-    if (result == BROTLI_DECODER_RESULT_SUCCESS) {
-      std::cout << "Decompression successful." << std::endl;
-    } else {
-      std::cerr << "Decompression failed with error code: "
-                << BrotliDecoderGetErrorCode(state) << std::endl;
-    }
-
-    // Clean up
-    BrotliDecoderDestroyInstance(state);
-    return result == BROTLI_DECODER_RESULT_SUCCESS;
-  }
-
-private:
-  std::filesystem::path file_path;
-};
-
-#endif
 
 int main(int argc, const char *argv[]) {
   std::filesystem::path transfer_list_file, new_dat_file, output_img;
@@ -709,21 +823,6 @@ int main(int argc, const char *argv[]) {
     usage(argv[0]);
   }
 
-#ifdef HAVE_BROTLI
-  BrotliManager brotli_manager(new_dat_file);
-  if (!brotli_manager.isValidBrotli()) {
-    std::cerr << "Warning: The input file " << new_dat_file
-              << " is not a valid Brotli-compressed file." << std::endl;
-  } else {
-    std::cout << "Decompressing Brotli-compressed file to "
-              << new_dat_file.replace_extension() << " ... ";
-    // Remove the excepted .br suffix
-    if (!brotli_manager.decompress(new_dat_file)) {
-      return EXIT_FAILURE;
-    }
-  }
-#endif
-
   TransferList tlist;
   std::vector<TransferList::ByteSegments> ranges;
 
@@ -764,7 +863,14 @@ int main(int argc, const char *argv[]) {
     InputFile input(new_dat_file);
     OutputImage image(output_img, max_file_size);
     try {
-      copyRanges(input, image, ranges);
+#ifdef HAVE_BROTLI
+      if (isBrotli(new_dat_file)) {
+        decompressRanges(input, image, ranges);
+      } else
+#endif
+      {
+        copyRanges(input, image, ranges);
+      }
       image.close();
     } catch (...) {
       image.discard();

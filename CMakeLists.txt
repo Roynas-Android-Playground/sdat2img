@@ -30,6 +30,10 @@ set(EXECUTABLE_NAME "sdat2img-cpp-${ARCH}-${BUILD_TYPE}")
 # Add the target
 add_executable(${EXECUTABLE_NAME} sdat2img.cpp)
 
+# For std::thread
+find_package(Threads REQUIRED)
+target_link_libraries(${EXECUTABLE_NAME} Threads::Threads)
+
 # Lets the kernel copy (or reflink) an uncompressed .new.dat by itself
 include(CheckCXXSymbolExists)
 check_cxx_symbol_exists(copy_file_range "unistd.h" HAVE_COPY_FILE_RANGE)
