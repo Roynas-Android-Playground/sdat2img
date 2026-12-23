@@ -4,18 +4,22 @@
  *
  */
 
+// Must come before any system header: without it, off_t is 32-bit on x86
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
+
 #include <algorithm>
-#include <array>
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
-#include <ostream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -29,17 +33,15 @@
 #include <brotli/decode.h>
 #endif
 
-#if defined _POSIX_C_SOURCE && _POSIX_C_SOURCE >= 200112L
-#define HAS_FADVISE
-#endif
-
-#ifdef HAS_FADVISE
+#if defined(__unix__) || defined(__APPLE__)
+#define HAS_POSIX_IO
 #include <fcntl.h>
 #include <unistd.h>
 #endif
 
 constexpr static std::string_view DEFAULT_OUTPUT = "system.img";
 constexpr static int BLOCK_SIZE = 4096;
+constexpr static size_t IO_BUFFER_SIZE = 4 * 1024 * 1024;
 using FileSizeT = std::fstream::off_type;
 
 // Define likely/unlikely based on the compiler used
@@ -57,7 +59,6 @@ struct TransferList {
   enum class Command { Erase, New, Zero };
   struct ByteSegments;
   using OperationsList = std::multimap<Command, ByteSegments>;
-  using ForEachCommand = std::function<void(Command, const ByteSegments &)>;
 
   struct ByteSegments {
   private:
@@ -66,19 +67,6 @@ struct TransferList {
 
   public:
     ByteSegments(FileSizeT begin, FileSizeT end) : _begin(begin), _end(end) {}
-
-    void writeToFile(std::istream &in, std::ostream &out) const {
-      FileSizeT block_count = _end - _begin;
-      std::cout << "Copying " << block_count << " blocks into position "
-                << _begin << "..." << std::endl;
-      out.seekp(_begin * BLOCK_SIZE, std::ios::beg);
-      while (block_count > 0) {
-        std::array<char, BLOCK_SIZE> buffer{};
-        in.read(buffer.data(), BLOCK_SIZE);
-        out.write(buffer.data(), BLOCK_SIZE);
-        block_count--;
-      }
-    }
 
     [[nodiscard]] FileSizeT end() const noexcept { return _end; }
     [[nodiscard]] FileSizeT begin() const noexcept { return _begin; }
@@ -94,8 +82,11 @@ private:
 public:
   // parser taking a transfer list file path.
   void parse(const std::filesystem::path &transfer_list_file);
-  inline void forEachCommand(const ForEachCommand &callbacks);
-  FileSizeT max();
+  // Highest block touched by any command, which is the size of the image.
+  [[nodiscard]] FileSizeT max() const;
+  // Ranges to fill from the new data file, in file order. Neighbours are
+  // merged, as the OTA tools split them every 1024 blocks.
+  [[nodiscard]] std::vector<ByteSegments> newRanges() const;
 
   // Convert string to Operations, throwing an error if invalid.
   static Command toOperations(const std::string &command) {
@@ -111,26 +102,16 @@ public:
   }
 };
 
-// std::ostream operator for TransferList::Command enum.
-std::ostream &operator<<(std::ostream &self,
-                         const TransferList::Command &operation) {
-  switch (operation) {
-  case TransferList::Command::Erase:
-    return self << "erase";
-  case TransferList::Command::New:
-    return self << "new";
-  case TransferList::Command::Zero:
-    return self << "zero";
-  }
-  return self;
-}
-
 // Declare a exception within file operations failure
 class IOException : public std::runtime_error {
 public:
   explicit IOException(const std::filesystem::path &path,
                        const std::string &message)
       : std::runtime_error("Couldn't " + message + " file: " + path.string()) {}
+  IOException(const std::filesystem::path &path, const std::string &message,
+              int error)
+      : std::runtime_error("Couldn't " + message + " file: " + path.string() +
+                           ": " + std::strerror(error)) {}
 };
 
 // Represent a text file with lines
@@ -294,26 +275,284 @@ void TransferList::parse(const std::filesystem::path &transfer_list_file) {
     const auto command = toOperations(split_line[0]);
 
     for (size_t i = 0; i < nums.size(); i += 2) {
+      ABORT_PARSING_IF(transfer_list, nums[i] < 0 || nums[i + 1] < nums[i]);
+      ABORT_PARSING_IF(transfer_list,
+                       nums[i + 1] >
+                           std::numeric_limits<FileSizeT>::max() / BLOCK_SIZE);
       commands.emplace(command,
                        TransferList::ByteSegments(nums[i], nums[i + 1]));
     }
   }
+  ABORT_PARSING_IF(transfer_list, commands.empty());
   std::cout << "Parsed " << commands.size() << " commands" << std::endl;
 }
 
-void TransferList::forEachCommand(const ForEachCommand &callbacks) {
-  // Commands is reversed, so we need to use cbegin, cend
-  for (const auto &it : commands) {
-    callbacks(it.first, it.second);
-  }
-}
-
-FileSizeT TransferList::max() {
+FileSizeT TransferList::max() const {
   return std::max_element(commands.begin(), commands.end(),
                           [](const auto &a, const auto &b) {
                             return a.second.end() < b.second.end();
                           })
       ->second.end();
+}
+
+std::vector<TransferList::ByteSegments> TransferList::newRanges() const {
+  std::vector<ByteSegments> ranges;
+  // Equal keys of a multimap keep their insertion order
+  const auto [first, last] = commands.equal_range(Command::New);
+  for (auto it = first; it != last; ++it) {
+    const ByteSegments &seg = it->second;
+    if (!ranges.empty() && ranges.back().end() == seg.begin()) {
+      ranges.back() = ByteSegments(ranges.back().begin(), seg.end());
+    } else {
+      ranges.emplace_back(seg);
+    }
+  }
+  return ranges;
+}
+
+#ifdef HAS_POSIX_IO
+
+// Sequential reader for the new data file
+class InputFile {
+public:
+  explicit InputFile(const std::filesystem::path &path)
+      : path(path), fd(open(path.c_str(), O_RDONLY)) {
+    if (unlikely(fd < 0)) {
+      throw IOException(path, "open", errno);
+    }
+#ifdef POSIX_FADV_SEQUENTIAL
+    // Only a hint, so failing (on a pipe, for example) is fine. No WILLNEED:
+    // that would read everything in, even if it ends up being reflinked.
+    posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+  }
+  ~InputFile() { close(fd); }
+  InputFile(const InputFile &) = delete;
+  InputFile &operator=(const InputFile &) = delete;
+
+  // Returns less than size only at the end of file
+  size_t read(uint8_t *data, size_t size) {
+    size_t done = 0;
+    while (done < size) {
+      const ssize_t ret = ::read(fd, data + done, size - done);
+      if (ret < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        throw IOException(path, "read", errno);
+      }
+      if (ret == 0) {
+        break;
+      }
+      done += static_cast<size_t>(ret);
+    }
+    return done;
+  }
+
+private:
+  friend class OutputImage;
+  std::filesystem::path path;
+  int fd;
+};
+
+// The image being written. Blocks that are never written stay as holes.
+class OutputImage {
+public:
+  OutputImage(const std::filesystem::path &path, FileSizeT size)
+      : path(path), fd(open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666)) {
+    if (unlikely(fd < 0)) {
+      throw IOException(path, "open", errno);
+    }
+    if (unlikely(ftruncate(fd, size) != 0)) {
+      const int error = errno;
+      discard();
+      throw IOException(path, "resize", error);
+    }
+  }
+  ~OutputImage() {
+    if (fd >= 0) {
+      ::close(fd);
+    }
+  }
+  OutputImage(const OutputImage &) = delete;
+  OutputImage &operator=(const OutputImage &) = delete;
+
+  void write(const uint8_t *data, size_t size, FileSizeT offset) {
+    while (size > 0) {
+      const ssize_t ret = pwrite(fd, data, size, offset);
+      if (ret < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        throw IOException(path, "write", errno);
+      }
+      data += ret;
+      size -= static_cast<size_t>(ret);
+      offset += ret;
+    }
+  }
+
+  // Copies from the current position of the input inside the kernel, which
+  // shares the blocks instead on filesystems with reflinks (btrfs, XFS).
+  // Returns the bytes copied, and leaves the rest to the caller: either this
+  // isn't supported here, or read()/write() will report the actual error.
+  FileSizeT copyFrom(InputFile &input, FileSizeT offset, FileSizeT size) {
+    FileSizeT done = 0;
+#ifdef HAVE_COPY_FILE_RANGE
+    constexpr FileSizeT kMaxChunk = 1024 * 1024 * 1024;
+    while (done < size) {
+      off_t position = offset + done;
+      const ssize_t ret = copy_file_range(
+          input.fd, nullptr, fd, &position,
+          static_cast<size_t>(std::min(size - done, kMaxChunk)), 0);
+      if (ret < 0 && errno == EINTR) {
+        continue;
+      }
+      if (ret <= 0) {
+        break;
+      }
+      done += ret;
+    }
+#endif
+    return done;
+  }
+
+  void close() {
+    const int ret = ::close(fd);
+    fd = -1;
+    if (unlikely(ret != 0)) {
+      throw IOException(path, "close", errno);
+    }
+  }
+
+  // Don't leave a half-written image behind
+  void discard() noexcept {
+    if (fd >= 0) {
+      ::close(fd);
+      fd = -1;
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+  }
+
+private:
+  std::filesystem::path path;
+  int fd;
+};
+
+#else // HAS_POSIX_IO
+
+class InputFile {
+public:
+  explicit InputFile(const std::filesystem::path &path)
+      : path(path), file(path, std::ios::binary) {
+    if (unlikely(!file)) {
+      throw IOException(path, "open");
+    }
+  }
+
+  size_t read(uint8_t *data, size_t size) {
+    file.read(reinterpret_cast<char *>(data),
+              static_cast<std::streamsize>(size));
+    if (unlikely(file.bad())) {
+      throw IOException(path, "read");
+    }
+    return static_cast<size_t>(file.gcount());
+  }
+
+private:
+  std::filesystem::path path;
+  std::ifstream file;
+};
+
+class OutputImage {
+public:
+  OutputImage(const std::filesystem::path &path, FileSizeT size)
+      : path(path), image_size(size), file(path, std::ios::binary) {
+    if (unlikely(!file)) {
+      throw IOException(path, "open");
+    }
+  }
+
+  void write(const uint8_t *data, size_t size, FileSizeT offset) {
+    file.seekp(offset, std::ios::beg);
+    file.write(reinterpret_cast<const char *>(data),
+               static_cast<std::streamsize>(size));
+    if (unlikely(!file)) {
+      throw IOException(path, "write");
+    }
+  }
+
+  FileSizeT copyFrom(InputFile & /*input*/, FileSizeT /*offset*/,
+                     FileSizeT /*size*/) {
+    return 0;
+  }
+
+  void close() {
+    file.close();
+    if (unlikely(!file)) {
+      throw IOException(path, "close");
+    }
+    std::filesystem::resize_file(path, image_size);
+  }
+
+  void discard() noexcept {
+    std::error_code ec;
+    file.close();
+    std::filesystem::remove(path, ec);
+  }
+
+private:
+  std::filesystem::path path;
+  FileSizeT image_size;
+  std::ofstream file;
+};
+
+#endif // HAS_POSIX_IO
+
+// Fill the ranges from an uncompressed new data file
+void copyRanges(InputFile &input, OutputImage &image,
+                const std::vector<TransferList::ByteSegments> &ranges) {
+  std::vector<uint8_t> buffer;
+  for (const auto &range : ranges) {
+    FileSizeT offset = range.begin() * BLOCK_SIZE;
+    const FileSizeT end = range.end() * BLOCK_SIZE;
+
+    offset += image.copyFrom(input, offset, end - offset);
+    while (offset < end) {
+      buffer.resize(IO_BUFFER_SIZE);
+      const size_t size =
+          input.read(buffer.data(), static_cast<size_t>(std::min<FileSizeT>(
+                                        end - offset, IO_BUFFER_SIZE)));
+      if (unlikely(size == 0)) {
+        throw std::runtime_error("New data file is truncated");
+      }
+      image.write(buffer.data(), size, offset);
+      offset += static_cast<FileSizeT>(size);
+    }
+  }
+}
+
+// Catch a wrong or truncated file before touching the output
+void checkNewDataSize(const std::filesystem::path &path,
+                      const std::vector<TransferList::ByteSegments> &ranges) {
+  if (!std::filesystem::is_regular_file(path)) {
+    return; // A pipe, or missing. Reading it will tell
+  }
+  const auto actual = static_cast<FileSizeT>(std::filesystem::file_size(path));
+  FileSizeT expected = 0;
+  for (const auto &range : ranges) {
+    expected += range.size() * BLOCK_SIZE;
+  }
+  if (unlikely(actual < expected)) {
+    throw std::runtime_error("New data file is truncated: " + path.string() +
+                             " has " + std::to_string(actual) + " of " +
+                             std::to_string(expected) + " bytes");
+  }
+  if (unlikely(actual > expected)) {
+    std::cerr << "Warning: Ignoring " << actual - expected << " extra bytes in "
+              << path << ". Is this the right transfer list?" << std::endl;
+  }
 }
 
 [[noreturn]] void usage(const char *exe) {
@@ -432,7 +671,6 @@ private:
 
 int main(int argc, const char *argv[]) {
   std::filesystem::path transfer_list_file, new_dat_file, output_img;
-  int block_count = 0;
   std::error_code ec;
 
   if (argc != 4 && argc != 3) {
@@ -471,20 +709,6 @@ int main(int argc, const char *argv[]) {
     usage(argv[0]);
   }
 
-  typedef const int cint;
-#ifdef HAS_FADVISE
-  cint fd = open(new_dat_file.c_str(), O_RDONLY);
-  if (fd != -1) {
-    cint rc =
-        posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL | POSIX_FADV_WILLNEED);
-    if (rc != 0) {
-      std::cerr << "Warning: Failed to set file advise: " << strerror(errno)
-                << std::endl;
-    }
-    close(fd);
-  }
-#endif
-
 #ifdef HAVE_BROTLI
   BrotliManager brotli_manager(new_dat_file);
   if (!brotli_manager.isValidBrotli()) {
@@ -501,9 +725,12 @@ int main(int argc, const char *argv[]) {
 #endif
 
   TransferList tlist;
+  std::vector<TransferList::ByteSegments> ranges;
 
   try {
     tlist.parse(transfer_list_file);
+    ranges = tlist.newRanges();
+    checkNewDataSize(new_dat_file, ranges);
   } catch (const std::exception &e) {
     std::cerr << "Error: " << e.what() << std::endl;
     return EXIT_FAILURE;
@@ -529,38 +756,24 @@ int main(int argc, const char *argv[]) {
     }
   }
 
-  std::ofstream output(output_img, std::ios::binary);
-  if (unlikely(!output)) {
-    std::cerr << "Error: Could not open file " << output_img << std::endl;
-    return EXIT_FAILURE;
-  }
-
-  std::ifstream input_dat(new_dat_file, std::ios::binary);
-  if (unlikely(!input_dat)) {
-    std::cerr << "Error: Could not open file " << new_dat_file << std::endl;
-    return EXIT_FAILURE;
-  }
-
   // Calculate total number of blocks
-  FileSizeT max_file_size = tlist.max() * BLOCK_SIZE;
+  const FileSizeT max_file_size = tlist.max() * BLOCK_SIZE;
   std::cout << "New file size: " << max_file_size << " bytes" << std::endl;
 
-  tlist.forEachCommand([&](const TransferList::Command c,
-                           const TransferList::ByteSegments &seg) {
-    switch (c) {
-    case TransferList::Command::New: {
-      seg.writeToFile(input_dat, output);
-      break;
+  try {
+    InputFile input(new_dat_file);
+    OutputImage image(output_img, max_file_size);
+    try {
+      copyRanges(input, image, ranges);
+      image.close();
+    } catch (...) {
+      image.discard();
+      throw;
     }
-    default:
-      std::cout << "Skipping command " << c << "..." << std::endl;
-    }
-  });
-
-  output.close();
-  input_dat.close();
-
-  std::filesystem::resize_file(output_img, max_file_size);
+  } catch (const std::exception &e) {
+    std::cerr << "Error: " << e.what() << std::endl;
+    return EXIT_FAILURE;
+  }
   std::cout << "Done! Output image: " << output_img << std::endl;
 
   return 0;

@@ -30,6 +30,13 @@ set(EXECUTABLE_NAME "sdat2img-cpp-${ARCH}-${BUILD_TYPE}")
 # Add the target
 add_executable(${EXECUTABLE_NAME} sdat2img.cpp)
 
+# Lets the kernel copy (or reflink) an uncompressed .new.dat by itself
+include(CheckCXXSymbolExists)
+check_cxx_symbol_exists(copy_file_range "unistd.h" HAVE_COPY_FILE_RANGE)
+if(HAVE_COPY_FILE_RANGE)
+    target_compile_definitions(${EXECUTABLE_NAME} PRIVATE HAVE_COPY_FILE_RANGE)
+endif()
+
 # Find brotli for inline-decompression
 find_package(Brotli)
 if (Brotli_FOUND)
