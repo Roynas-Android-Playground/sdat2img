@@ -41,4 +41,14 @@ This is a simple example on a Linux system:
 Where LineageExtracted/ contains `system.new.dat` `system.transfer.list` and it would output to LineageExtracted/system.img (as inferred)
 
 ## Performance
-- This is even faster than the C++ implementation
+**NO ONE BEATS C++.** 🏎️ The best you can get is a tie, because both just let the kernel do the work:
+
+| 1.2 GiB `.new.dat` | Rust | C++ |
+|---|---|---|
+| ext4 | 0.34s | 0.33s |
+| btrfs | 0.004s | 0.005s |
+| XFS | 0.015s | 0.007s |
+
+(Yes, btrfs. One millisecond is noise, it doesn't count.)
+
+The [C++ version](https://github.com/Roynas-Android-Playground/sdat2img/tree/cpp) also takes `.new.dat.br` and ROM zips directly.
