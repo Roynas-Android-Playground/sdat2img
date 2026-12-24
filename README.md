@@ -68,22 +68,44 @@ Where LineageExtracted/ contains `system.new.dat(.br)` `system.transfer.list` an
 ```
 
 ## Performance and comparison with Python implementation
-- Python: 150 lines
-- C++: 530 lines
+- Python: 143 lines
+- C++: 1592 lines
 
-C++ (Around x3.5 faster):
+Tested with a real ROM, DerpFest 16.2 (Android 16) for the Galaxy A30. Its `system` is a 2.1 GB `.new.dat.br`, or a 4.6 GB `.new.dat` after decompressing. Median of 3 runs, in a 4 vCPU Linux VM on a Ryzen 7 9800X3D.
+
+### ROM zip to system.img
+
+| | Python | C++ |
+|---|---|---|
+| `unzip` | 5.9s | - |
+| `brotli -d` | 9.1s | - |
+| `sdat2img` | 4.9s | 8.9s |
+| **Total** | **19.8s** | **8.9s (Around x2.2 faster)** |
+
+The C++ version needs no space for the extracted files either.
+
+### system.new.dat to system.img
+
+C++ (Around x1.5 faster, the rest is the disk):
 ```
-real    0m1.278s
-user    0m0.086s
-sys     0m1.102s
+real    0m3.224s
+user    0m0.004s
+sys     0m1.591s
 ```
 
 Python:
 ```
-real    0m4.366s
-user    0m0.871s
-sys     0m2.336s
+real    0m4.878s
+user    0m0.597s
+sys     0m2.289s
 ```
+
+On btrfs and XFS, the C++ version shares the blocks of the `.new.dat` instead of copying them. With a 1.2 GiB `.new.dat` on another machine:
+
+| | Python | C++ |
+|---|---|---|
+| btrfs | 1.05s | 0.004s |
+| XFS | 0.86s | 0.008s |
 
 ![image](https://github.com/user-attachments/assets/8d60e29c-6195-44a4-9bca-0e546041dc5b)
 
