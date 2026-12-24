@@ -319,10 +319,23 @@ std::vector<TransferList::ByteSegments> TransferList::newRanges() const {
   return ranges;
 }
 
+// Something to read data from, in order
+class DataSource {
+public:
+  virtual ~DataSource() = default;
+
+  // Returns less than size only at the end of the data
+  virtual size_t read(uint8_t *data, size_t size) = 0;
+
+  // Call this after reading everything that is needed. Throws if what has been
+  // read turns out to be damaged.
+  virtual void finish() {}
+};
+
 #ifdef HAS_POSIX_IO
 
-// Sequential reader for the new data file
-class InputFile {
+// Sequential reader for a file
+class InputFile : public DataSource {
 public:
   explicit InputFile(const std::filesystem::path &path)
       : path(path), fd(open(path.c_str(), O_RDONLY)) {
@@ -335,12 +348,11 @@ public:
     posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 #endif
   }
-  ~InputFile() { close(fd); }
+  ~InputFile() override { close(fd); }
   InputFile(const InputFile &) = delete;
   InputFile &operator=(const InputFile &) = delete;
 
-  // Returns less than size only at the end of file
-  size_t read(uint8_t *data, size_t size) {
+  size_t read(uint8_t *data, size_t size) override {
     size_t done = 0;
     while (done < size) {
       const ssize_t ret = ::read(fd, data + done, size - done);
@@ -453,7 +465,7 @@ private:
 
 #else // HAS_POSIX_IO
 
-class InputFile {
+class InputFile : public DataSource {
 public:
   explicit InputFile(const std::filesystem::path &path)
       : path(path), file(path, std::ios::binary) {
@@ -462,7 +474,7 @@ public:
     }
   }
 
-  size_t read(uint8_t *data, size_t size) {
+  size_t read(uint8_t *data, size_t size) override {
     file.read(reinterpret_cast<char *>(data),
               static_cast<std::streamsize>(size));
     if (unlikely(file.bad())) {
@@ -521,7 +533,8 @@ private:
 
 #endif // HAS_POSIX_IO
 
-// Fill the ranges from an uncompressed new data file
+// Fill the ranges from an uncompressed new data file, inside the kernel if
+// possible
 void copyRanges(InputFile &input, OutputImage &image,
                 const std::vector<TransferList::ByteSegments> &ranges) {
   std::vector<uint8_t> buffer;
@@ -543,8 +556,6 @@ void copyRanges(InputFile &input, OutputImage &image,
     }
   }
 }
-
-#ifdef HAVE_BROTLI
 
 // Spreads a contiguous stream of data over the ranges of the image
 class RangeWriter {
@@ -679,49 +690,19 @@ private:
   std::thread thread;
 };
 
-// Fill the ranges from a brotli compressed new data file
-void decompressRanges(InputFile &input, OutputImage &image,
-                      const std::vector<TransferList::ByteSegments> &ranges) {
-  const std::unique_ptr<BrotliDecoderState,
-                        decltype(&BrotliDecoderDestroyInstance)>
-      state(BrotliDecoderCreateInstance(nullptr, nullptr, nullptr),
-            &BrotliDecoderDestroyInstance);
-  if (unlikely(!state)) {
-    throw std::bad_alloc();
-  }
-
+// Fill the ranges from data which has to go through us, for decompression
+void streamRanges(DataSource &input, OutputImage &image,
+                  const std::vector<TransferList::ByteSegments> &ranges) {
   RangeWriter writer(image, ranges);
   BackgroundWriter background(writer);
-  std::vector<uint8_t> compressed(IO_BUFFER_SIZE);
-  size_t available_in = 0;
-  const uint8_t *next_in = nullptr;
-  BrotliDecoderResult result = BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT;
+  size_t size = 0;
 
-  while (result != BROTLI_DECODER_RESULT_SUCCESS) {
-    uint8_t *next_out = background.acquire();
-    size_t available_out = IO_BUFFER_SIZE;
-
-    do {
-      if (result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT) {
-        next_in = compressed.data();
-        available_in = input.read(compressed.data(), compressed.size());
-        if (unlikely(available_in == 0)) {
-          throw std::runtime_error("Brotli data is truncated");
-        }
-      }
-      result =
-          BrotliDecoderDecompressStream(state.get(), &available_in, &next_in,
-                                        &available_out, &next_out, nullptr);
-    } while (result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT);
-
-    if (unlikely(result == BROTLI_DECODER_RESULT_ERROR)) {
-      throw std::runtime_error(
-          std::string("Brotli data is corrupted: ") +
-          BrotliDecoderErrorString(BrotliDecoderGetErrorCode(state.get())));
-    }
-    background.submit(IO_BUFFER_SIZE - available_out);
-  }
+  do {
+    size = input.read(background.acquire(), IO_BUFFER_SIZE);
+    background.submit(size);
+  } while (size == IO_BUFFER_SIZE);
   background.finish();
+  input.finish();
 
   if (unlikely(!writer.done())) {
     throw std::runtime_error(
@@ -733,6 +714,54 @@ void decompressRanges(InputFile &input, OutputImage &image,
               << std::endl;
   }
 }
+
+#ifdef HAVE_BROTLI
+
+// Decompresses what it reads from another source
+class BrotliSource : public DataSource {
+public:
+  explicit BrotliSource(std::unique_ptr<DataSource> source)
+      : input(std::move(source)),
+        state(BrotliDecoderCreateInstance(nullptr, nullptr, nullptr),
+              &BrotliDecoderDestroyInstance),
+        compressed(IO_BUFFER_SIZE) {
+    if (unlikely(!state)) {
+      throw std::bad_alloc();
+    }
+  }
+
+  size_t read(uint8_t *data, size_t size) override {
+    size_t available_out = size;
+    while (available_out > 0 && result != BROTLI_DECODER_RESULT_SUCCESS) {
+      if (result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT) {
+        next_in = compressed.data();
+        available_in = input->read(compressed.data(), compressed.size());
+        if (unlikely(available_in == 0)) {
+          throw std::runtime_error("Brotli data is truncated");
+        }
+      }
+      result = BrotliDecoderDecompressStream(
+          state.get(), &available_in, &next_in, &available_out, &data, nullptr);
+      if (unlikely(result == BROTLI_DECODER_RESULT_ERROR)) {
+        throw std::runtime_error(
+            std::string("Brotli data is corrupted: ") +
+            BrotliDecoderErrorString(BrotliDecoderGetErrorCode(state.get())));
+      }
+    }
+    return size - available_out;
+  }
+
+  void finish() override { input->finish(); }
+
+private:
+  std::unique_ptr<DataSource> input;
+  std::unique_ptr<BrotliDecoderState, decltype(&BrotliDecoderDestroyInstance)>
+      state;
+  std::vector<uint8_t> compressed;
+  size_t available_in = 0;
+  const uint8_t *next_in = nullptr;
+  BrotliDecoderResult result = BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT;
+};
 
 #endif // HAVE_BROTLI
 
@@ -824,16 +853,19 @@ public:
   }
 
   void convert() const {
-    InputFile input(new_dat_file);
+    std::unique_ptr<DataSource> input =
+        std::make_unique<InputFile>(new_dat_file);
+#ifdef HAVE_BROTLI
+    if (isBrotli(new_dat_file)) {
+      input = std::make_unique<BrotliSource>(std::move(input));
+    }
+#endif
     OutputImage image(output_img, image_size);
     try {
-#ifdef HAVE_BROTLI
-      if (isBrotli(new_dat_file)) {
-        decompressRanges(input, image, ranges);
-      } else
-#endif
-      {
-        copyRanges(input, image, ranges);
+      if (auto *file = dynamic_cast<InputFile *>(input.get())) {
+        copyRanges(*file, image, ranges);
+      } else {
+        streamRanges(*input, image, ranges);
       }
       image.close();
     } catch (...) {
