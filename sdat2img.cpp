@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -40,6 +41,10 @@
 
 #ifdef HAVE_BROTLI
 #include <brotli/decode.h>
+#endif
+
+#ifdef HAVE_ZLIB
+#include <zlib.h>
 #endif
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -62,6 +67,8 @@ using FileSizeT = std::fstream::off_type;
 #define likely(x) (x)
 #define unlikely(x) (x)
 #endif
+
+struct TextFile;
 
 // Represents the transfer.list file
 struct TransferList {
@@ -89,8 +96,8 @@ private:
   OperationsList commands;
 
 public:
-  // parser taking a transfer list file path.
-  void parse(const std::filesystem::path &transfer_list_file);
+  // parser taking an opened transfer list file.
+  void parse(TextFile &transfer_list);
   // Highest block touched by any command, which is the size of the image.
   [[nodiscard]] FileSizeT max() const;
   // Ranges to fill from the new data file, in file order. Neighbours are
@@ -126,14 +133,18 @@ public:
 // Represent a text file with lines
 struct TextFile {
 private:
-  std::ifstream file;
+  std::unique_ptr<std::istream> file;
   int line_num{};
   std::filesystem::path path;
 
 public:
   explicit TextFile(const std::filesystem::path &path)
-      : file(path), path(path) {
-    if (unlikely(!file.is_open())) {
+      : TextFile(std::make_unique<std::ifstream>(path), path) {}
+  // For text which isn't in a file. The path is only for the error messages.
+  TextFile(std::unique_ptr<std::istream> stream,
+           const std::filesystem::path &path)
+      : file(std::move(stream)), path(path) {
+    if (unlikely(!*file)) {
       throw IOException(path, "open");
     }
   }
@@ -141,7 +152,7 @@ public:
   template <typename T = std::string> bool takeOneLine(T *out) {
     std::string line;
     std::stringstream stream;
-    if (unlikely(!getline(file, line))) {
+    if (unlikely(!getline(*file, line))) {
       return false;
     }
     ++line_num;
@@ -159,7 +170,7 @@ public:
   }
   void ignoreLine() {
     std::string line;
-    if (likely(getline(file, line))) {
+    if (likely(getline(*file, line))) {
       ++line_num;
     }
   }
@@ -239,10 +250,9 @@ std::vector<FileSizeT> parseRanges(const std::string &src) {
   return ret;
 }
 
-void TransferList::parse(const std::filesystem::path &transfer_list_file) {
+void TransferList::parse(TextFile &transfer_list) {
   std::string line;
   std::vector<FileSizeT> nums;
-  TextFile transfer_list(transfer_list_file);
 
   // First line is the version
   if (unlikely(!transfer_list.takeOneLine(&version))) {
@@ -319,10 +329,23 @@ std::vector<TransferList::ByteSegments> TransferList::newRanges() const {
   return ranges;
 }
 
+// Something to read data from, in order
+class DataSource {
+public:
+  virtual ~DataSource() = default;
+
+  // Returns less than size only at the end of the data
+  virtual size_t read(uint8_t *data, size_t size) = 0;
+
+  // Call this after reading everything that is needed. Throws if what has been
+  // read turns out to be damaged.
+  virtual void finish() {}
+};
+
 #ifdef HAS_POSIX_IO
 
-// Sequential reader for the new data file
-class InputFile {
+// Sequential reader for a file
+class InputFile : public DataSource {
 public:
   explicit InputFile(const std::filesystem::path &path)
       : path(path), fd(open(path.c_str(), O_RDONLY)) {
@@ -335,12 +358,11 @@ public:
     posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 #endif
   }
-  ~InputFile() { close(fd); }
+  ~InputFile() override { close(fd); }
   InputFile(const InputFile &) = delete;
   InputFile &operator=(const InputFile &) = delete;
 
-  // Returns less than size only at the end of file
-  size_t read(uint8_t *data, size_t size) {
+  size_t read(uint8_t *data, size_t size) override {
     size_t done = 0;
     while (done < size) {
       const ssize_t ret = ::read(fd, data + done, size - done);
@@ -356,6 +378,12 @@ public:
       done += static_cast<size_t>(ret);
     }
     return done;
+  }
+
+  void seek(FileSizeT offset) {
+    if (unlikely(lseek(fd, offset, SEEK_SET) < 0)) {
+      throw IOException(path, "seek", errno);
+    }
   }
 
 private:
@@ -453,7 +481,7 @@ private:
 
 #else // HAS_POSIX_IO
 
-class InputFile {
+class InputFile : public DataSource {
 public:
   explicit InputFile(const std::filesystem::path &path)
       : path(path), file(path, std::ios::binary) {
@@ -462,13 +490,21 @@ public:
     }
   }
 
-  size_t read(uint8_t *data, size_t size) {
+  size_t read(uint8_t *data, size_t size) override {
     file.read(reinterpret_cast<char *>(data),
               static_cast<std::streamsize>(size));
     if (unlikely(file.bad())) {
       throw IOException(path, "read");
     }
     return static_cast<size_t>(file.gcount());
+  }
+
+  void seek(FileSizeT offset) {
+    file.clear();
+    file.seekg(offset, std::ios::beg);
+    if (unlikely(!file)) {
+      throw IOException(path, "seek");
+    }
   }
 
 private:
@@ -521,7 +557,8 @@ private:
 
 #endif // HAS_POSIX_IO
 
-// Fill the ranges from an uncompressed new data file
+// Fill the ranges from an uncompressed new data file, inside the kernel if
+// possible
 void copyRanges(InputFile &input, OutputImage &image,
                 const std::vector<TransferList::ByteSegments> &ranges) {
   std::vector<uint8_t> buffer;
@@ -543,8 +580,6 @@ void copyRanges(InputFile &input, OutputImage &image,
     }
   }
 }
-
-#ifdef HAVE_BROTLI
 
 // Spreads a contiguous stream of data over the ranges of the image
 class RangeWriter {
@@ -679,49 +714,19 @@ private:
   std::thread thread;
 };
 
-// Fill the ranges from a brotli compressed new data file
-void decompressRanges(InputFile &input, OutputImage &image,
-                      const std::vector<TransferList::ByteSegments> &ranges) {
-  const std::unique_ptr<BrotliDecoderState,
-                        decltype(&BrotliDecoderDestroyInstance)>
-      state(BrotliDecoderCreateInstance(nullptr, nullptr, nullptr),
-            &BrotliDecoderDestroyInstance);
-  if (unlikely(!state)) {
-    throw std::bad_alloc();
-  }
-
+// Fill the ranges from data which has to go through us, for decompression
+void streamRanges(DataSource &input, OutputImage &image,
+                  const std::vector<TransferList::ByteSegments> &ranges) {
   RangeWriter writer(image, ranges);
   BackgroundWriter background(writer);
-  std::vector<uint8_t> compressed(IO_BUFFER_SIZE);
-  size_t available_in = 0;
-  const uint8_t *next_in = nullptr;
-  BrotliDecoderResult result = BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT;
+  size_t size = 0;
 
-  while (result != BROTLI_DECODER_RESULT_SUCCESS) {
-    uint8_t *next_out = background.acquire();
-    size_t available_out = IO_BUFFER_SIZE;
-
-    do {
-      if (result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT) {
-        next_in = compressed.data();
-        available_in = input.read(compressed.data(), compressed.size());
-        if (unlikely(available_in == 0)) {
-          throw std::runtime_error("Brotli data is truncated");
-        }
-      }
-      result =
-          BrotliDecoderDecompressStream(state.get(), &available_in, &next_in,
-                                        &available_out, &next_out, nullptr);
-    } while (result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT);
-
-    if (unlikely(result == BROTLI_DECODER_RESULT_ERROR)) {
-      throw std::runtime_error(
-          std::string("Brotli data is corrupted: ") +
-          BrotliDecoderErrorString(BrotliDecoderGetErrorCode(state.get())));
-    }
-    background.submit(IO_BUFFER_SIZE - available_out);
-  }
+  do {
+    size = input.read(background.acquire(), IO_BUFFER_SIZE);
+    background.submit(size);
+  } while (size == IO_BUFFER_SIZE);
   background.finish();
+  input.finish();
 
   if (unlikely(!writer.done())) {
     throw std::runtime_error(
@@ -734,19 +739,517 @@ void decompressRanges(InputFile &input, OutputImage &image,
   }
 }
 
+// Reads a source on its own thread, so that decoding rarely has to wait for the
+// disk. Starts on the first use.
+class ReadAhead {
+public:
+  explicit ReadAhead(std::unique_ptr<DataSource> source)
+      : source(std::move(source)) {}
+  ~ReadAhead() { stop(); }
+  ReadAhead(const ReadAhead &) = delete;
+  ReadAhead &operator=(const ReadAhead &) = delete;
+
+  struct Chunk {
+    const uint8_t *data = nullptr;
+    size_t size = 0;
+  };
+
+  // Get more data, which is valid until the next call. Empty at the end.
+  Chunk next() {
+    if (!thread.joinable()) {
+      for (auto &buffer : buffers) {
+        buffer.data.resize(IO_BUFFER_SIZE);
+      }
+      thread = std::thread(&ReadAhead::run, this);
+    }
+    std::unique_lock<std::mutex> lock(mutex);
+    if (in_use) {
+      in_use = false;
+      head = (head + 1) % buffers.size();
+      --filled;
+      changed.notify_all();
+    }
+    changed.wait(lock, [this] { return filled > 0 || ended; });
+    if (filled == 0) {
+      if (unlikely(error != nullptr)) {
+        std::rethrow_exception(error);
+      }
+      return {};
+    }
+    in_use = true;
+    return {buffers[head].data.data(), buffers[head].size};
+  }
+
+  // See DataSource::finish()
+  void finish() {
+    stop();
+    if (unlikely(error != nullptr)) {
+      std::rethrow_exception(error);
+    }
+    source->finish();
+  }
+
+private:
+  struct Buffer {
+    std::vector<uint8_t> data;
+    size_t size = 0;
+  };
+
+  void stop() {
+    {
+      const std::lock_guard<std::mutex> lock(mutex);
+      stopping = true;
+    }
+    changed.notify_all();
+    if (thread.joinable()) {
+      thread.join();
+    }
+  }
+
+  void run() {
+    bool more = true;
+    for (size_t tail = 0; more; tail = (tail + 1) % buffers.size()) {
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock,
+                     [this] { return filled < buffers.size() || stopping; });
+        if (stopping) {
+          return;
+        }
+      }
+      size_t size = 0;
+      std::exception_ptr failure;
+      try {
+        size = source->read(buffers[tail].data.data(), IO_BUFFER_SIZE);
+      } catch (...) {
+        failure = std::current_exception();
+      }
+      more = size == IO_BUFFER_SIZE;
+      {
+        const std::lock_guard<std::mutex> lock(mutex);
+        if (size > 0) {
+          buffers[tail].size = size;
+          ++filled;
+        }
+        error = failure;
+        ended = !more;
+      }
+      changed.notify_all();
+    }
+  }
+
+  std::unique_ptr<DataSource> source;
+  std::array<Buffer, 4> buffers;
+  size_t head = 0;
+  size_t filled = 0;
+  bool in_use = false;
+  bool ended = false;
+  bool stopping = false;
+  std::exception_ptr error;
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::thread thread;
+};
+
+#ifdef HAVE_BROTLI
+
+// Decompresses what it reads from another source
+class BrotliSource : public DataSource {
+public:
+  explicit BrotliSource(std::unique_ptr<DataSource> source)
+      : input(std::move(source)),
+        state(BrotliDecoderCreateInstance(nullptr, nullptr, nullptr),
+              &BrotliDecoderDestroyInstance) {
+    if (unlikely(!state)) {
+      throw std::bad_alloc();
+    }
+  }
+
+  size_t read(uint8_t *data, size_t size) override {
+    size_t available_out = size;
+    while (available_out > 0 && result != BROTLI_DECODER_RESULT_SUCCESS) {
+      if (result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT) {
+        const auto chunk = input.next();
+        next_in = chunk.data;
+        available_in = chunk.size;
+        if (unlikely(available_in == 0)) {
+          throw std::runtime_error("Brotli data is truncated");
+        }
+      }
+      result = BrotliDecoderDecompressStream(
+          state.get(), &available_in, &next_in, &available_out, &data, nullptr);
+      if (unlikely(result == BROTLI_DECODER_RESULT_ERROR)) {
+        throw std::runtime_error(
+            std::string("Brotli data is corrupted: ") +
+            BrotliDecoderErrorString(BrotliDecoderGetErrorCode(state.get())));
+      }
+    }
+    return size - available_out;
+  }
+
+  void finish() override { input.finish(); }
+
+private:
+  ReadAhead input;
+  std::unique_ptr<BrotliDecoderState, decltype(&BrotliDecoderDestroyInstance)>
+      state;
+  size_t available_in = 0;
+  const uint8_t *next_in = nullptr;
+  BrotliDecoderResult result = BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT;
+};
+
 #endif // HAVE_BROTLI
+
+// Tell a zip from a transfer list, which starts with a number
+bool isZip(const std::filesystem::path &path) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec)) {
+    return false; // Don't take anything out of a pipe
+  }
+  std::array<char, 4> magic{};
+  std::ifstream(path, std::ios::binary).read(magic.data(), magic.size());
+  return std::string_view(magic.data(), magic.size()) == "PK\3\4";
+}
+
+#ifdef HAVE_ZLIB
+
+// What the directory of a zip says about a file in it
+struct ZipEntry {
+  static constexpr unsigned kStored = 0;
+  static constexpr unsigned kDeflated = 8;
+
+  unsigned method = kStored;
+  bool encrypted = false;
+  uint32_t crc = 0;
+  FileSizeT compressed_size = 0;
+  FileSizeT size = 0;
+  FileSizeT header_offset = 0;
+};
+
+// Reads the given size from the current position of a file
+class FileSlice : public DataSource {
+public:
+  FileSlice(std::unique_ptr<InputFile> file, FileSizeT size)
+      : file(std::move(file)), left(size) {}
+
+  size_t read(uint8_t *data, size_t size) override {
+    size = static_cast<size_t>(std::min(left, static_cast<FileSizeT>(size)));
+    if (unlikely(file->read(data, size) != size)) {
+      throw std::runtime_error("Zip file is truncated");
+    }
+    left -= static_cast<FileSizeT>(size);
+    return size;
+  }
+
+private:
+  std::unique_ptr<InputFile> file;
+  FileSizeT left;
+};
+
+// Reads a file in a zip, and checks it like unzip would
+class ZipSource : public DataSource {
+public:
+  // The input is the data as it is in the zip
+  ZipSource(std::unique_ptr<DataSource> data, const ZipEntry &entry,
+            std::string name)
+      : entry(entry), name(std::move(name)) {
+    if (entry.method == ZipEntry::kStored) {
+      stored = std::move(data);
+    } else {
+      deflated = std::make_unique<ReadAhead>(std::move(data));
+      // Negative means that there's no zlib header
+      if (unlikely(inflateInit2(&stream, -MAX_WBITS) != Z_OK)) {
+        throw std::bad_alloc();
+      }
+    }
+  }
+  ~ZipSource() override {
+    if (entry.method == ZipEntry::kDeflated) {
+      inflateEnd(&stream);
+    }
+  }
+  ZipSource(const ZipSource &) = delete;
+  ZipSource &operator=(const ZipSource &) = delete;
+
+  size_t read(uint8_t *data, size_t size) override {
+    const size_t done = entry.method == ZipEntry::kDeflated
+                            ? readDeflated(data, size)
+                            : stored->read(data, size);
+    crc = crc32_z(crc, data, done);
+    total += static_cast<FileSizeT>(done);
+    if (unlikely(total > entry.size)) {
+      corrupted();
+    }
+    return done;
+  }
+
+  void finish() override {
+    // The CRC needs all of it, even if whoever was reading didn't
+    std::vector<uint8_t> rest(IO_BUFFER_SIZE);
+    while (read(rest.data(), rest.size()) == rest.size()) {
+    }
+    if (unlikely(total != entry.size || crc != entry.crc)) {
+      corrupted();
+    }
+  }
+
+private:
+  [[noreturn]] void corrupted() const {
+    throw std::runtime_error(name + " is corrupted in the zip file");
+  }
+
+  size_t readDeflated(uint8_t *data, size_t size) {
+    stream.next_out = data;
+    stream.avail_out = static_cast<uInt>(size);
+    while (stream.avail_out > 0 && !ended) {
+      if (stream.avail_in == 0) {
+        const auto chunk = deflated->next();
+        stream.next_in = const_cast<Bytef *>(chunk.data);
+        stream.avail_in = static_cast<uInt>(chunk.size);
+      }
+      // Running out of input too early is an error here too, Z_BUF_ERROR
+      const int ret = inflate(&stream, Z_NO_FLUSH);
+      if (unlikely(ret != Z_OK && ret != Z_STREAM_END)) {
+        corrupted();
+      }
+      ended = ret == Z_STREAM_END;
+    }
+    return size - stream.avail_out;
+  }
+
+  // Only one of them is set
+  std::unique_ptr<DataSource> stored;
+  std::unique_ptr<ReadAhead> deflated;
+  ZipEntry entry;
+  std::string name;
+  FileSizeT total = 0;
+  uLong crc = 0;
+  z_stream stream{};
+  bool ended = false;
+};
+
+// Gives access to the files in a zip without extracting them
+class ZipArchive {
+public:
+  explicit ZipArchive(const std::filesystem::path &path)
+      : path(path),
+        file_size(static_cast<FileSizeT>(std::filesystem::file_size(path))) {
+    readDirectory();
+  }
+
+  [[nodiscard]] const std::filesystem::path &location() const noexcept {
+    return path;
+  }
+
+  [[nodiscard]] const std::map<std::string, ZipEntry> &files() const noexcept {
+    return entries;
+  }
+
+  [[nodiscard]] const ZipEntry &find(const std::string &name) const {
+    const auto it = entries.find(name);
+    if (unlikely(it == entries.end())) {
+      throw std::runtime_error("No " + name + " in " + path.string());
+    }
+    return it->second;
+  }
+
+  // Every source opens the zip by itself, so they can be used in parallel
+  std::unique_ptr<DataSource> open(const std::string &name) const {
+    constexpr FileSizeT kHeaderSize = 30;
+    const ZipEntry &entry = find(name);
+
+    if (unlikely(entry.encrypted)) {
+      throw std::runtime_error(name + " is encrypted in the zip file");
+    }
+    if (unlikely(entry.method != ZipEntry::kStored &&
+                 entry.method != ZipEntry::kDeflated)) {
+      throw std::runtime_error(name + " has an unsupported zip compression: " +
+                               std::to_string(entry.method));
+    }
+    // The name and extra field here can differ from the ones in the directory
+    auto file = std::make_unique<InputFile>(path);
+    const Bytes header = readAt(*file, entry.header_offset, kHeaderSize);
+    const FileSizeT data = entry.header_offset + kHeaderSize +
+                           length(header, 26, 2) + length(header, 28, 2);
+    if (unlikely(number(header, 0, 4) != 0x04034b50 || data > file_size ||
+                 entry.compressed_size > file_size - data)) {
+      corrupted();
+    }
+    file->seek(data);
+    return std::make_unique<ZipSource>(
+        std::make_unique<FileSlice>(std::move(file), entry.compressed_size),
+        entry, name);
+  }
+
+  // Get a whole file at once, for small ones
+  [[nodiscard]] std::string readText(const std::string &name) const {
+    constexpr FileSizeT kMaxSize = 64 * 1024 * 1024;
+    const FileSizeT size = find(name).size;
+    if (unlikely(size > kMaxSize)) {
+      throw std::runtime_error(name + " is too big");
+    }
+    std::string text(static_cast<size_t>(size), '\0');
+    const auto source = open(name);
+    source->read(reinterpret_cast<uint8_t *>(text.data()), text.size());
+    source->finish();
+    return text;
+  }
+
+private:
+  using Bytes = std::vector<uint8_t>;
+
+  [[noreturn]] void corrupted() const {
+    throw std::runtime_error("Zip file is truncated or corrupted: " +
+                             path.string());
+  }
+
+  // Get a little endian number out of a header
+  [[nodiscard]] uint64_t number(const Bytes &data, size_t offset,
+                                size_t size) const {
+    if (unlikely(offset > data.size() || size > data.size() - offset)) {
+      corrupted();
+    }
+    uint64_t value = 0;
+    for (size_t i = size; i > 0; --i) {
+      value = value << 8 | data[offset + i - 1];
+    }
+    return value;
+  }
+
+  // Same, for sizes and offsets. The limit keeps sums of them from overflowing.
+  [[nodiscard]] FileSizeT length(const Bytes &data, size_t offset,
+                                 size_t size) const {
+    constexpr FileSizeT kLimit = std::numeric_limits<FileSizeT>::max() / 4;
+    const uint64_t value = number(data, offset, size);
+    if (unlikely(value > static_cast<uint64_t>(kLimit))) {
+      corrupted();
+    }
+    return static_cast<FileSizeT>(value);
+  }
+
+  [[nodiscard]] Bytes readAt(InputFile &file, FileSizeT offset,
+                             FileSizeT size) const {
+    if (unlikely(offset > file_size || size > file_size - offset)) {
+      corrupted();
+    }
+    Bytes data(static_cast<size_t>(size));
+    file.seek(offset);
+    if (unlikely(file.read(data.data(), data.size()) != data.size())) {
+      corrupted();
+    }
+    return data;
+  }
+
+  void readDirectory() {
+    constexpr FileSizeT kEndSize = 22;
+    constexpr FileSizeT kMaxComment = 0xFFFF;
+    constexpr FileSizeT kLocator64Size = 20;
+    constexpr FileSizeT kEnd64Size = 56;
+    InputFile file(path);
+
+    // The end record is followed by a comment, which is where the signature of
+    // an OTA package is. So look for it from the back.
+    const FileSizeT tail_size = std::min(file_size, kEndSize + kMaxComment);
+    const Bytes tail = readAt(file, file_size - tail_size, tail_size);
+    FileSizeT end = tail_size - kEndSize;
+    while (end >= 0 &&
+           (number(tail, end, 4) != 0x06054b50 ||
+            length(tail, end + 20, 2) != tail_size - end - kEndSize)) {
+      --end;
+    }
+    if (unlikely(end < 0)) {
+      corrupted();
+    }
+    uint64_t count = number(tail, end + 10, 2);
+    FileSizeT size = length(tail, end + 12, 4);
+    FileSizeT offset = length(tail, end + 16, 4);
+
+    // Past 4 GiB or 65535 files, the real values are in a zip64 record
+    const FileSizeT locator = file_size - tail_size + end - kLocator64Size;
+    if (locator >= 0 &&
+        (count == 0xFFFF || size == 0xFFFFFFFF || offset == 0xFFFFFFFF)) {
+      const Bytes locator64 = readAt(file, locator, kLocator64Size);
+      if (number(locator64, 0, 4) == 0x07064b50) {
+        const Bytes end64 = readAt(file, length(locator64, 8, 8), kEnd64Size);
+        if (unlikely(number(end64, 0, 4) != 0x06064b50)) {
+          corrupted();
+        }
+        count = number(end64, 32, 8);
+        size = length(end64, 40, 8);
+        offset = length(end64, 48, 8);
+      }
+    }
+
+    const Bytes directory = readAt(file, offset, size);
+    size_t pos = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+      pos = readEntry(directory, pos);
+    }
+  }
+
+  // Returns the position of the next entry
+  size_t readEntry(const Bytes &directory, size_t pos) {
+    constexpr size_t kHeaderSize = 46;
+    if (unlikely(number(directory, pos, 4) != 0x02014b50)) {
+      corrupted();
+    }
+    ZipEntry entry;
+    entry.encrypted = (number(directory, pos + 8, 2) & 1) != 0;
+    entry.method = static_cast<unsigned>(number(directory, pos + 10, 2));
+    entry.crc = static_cast<uint32_t>(number(directory, pos + 16, 4));
+    entry.compressed_size = length(directory, pos + 20, 4);
+    entry.size = length(directory, pos + 24, 4);
+    entry.header_offset = length(directory, pos + 42, 4);
+
+    const size_t name = pos + kHeaderSize;
+    size_t extra = name + number(directory, pos + 28, 2);
+    const size_t extra_end = extra + number(directory, pos + 30, 2);
+    const size_t next = extra_end + number(directory, pos + 32, 2);
+    if (unlikely(next > directory.size())) {
+      corrupted();
+    }
+    std::string file_name(directory.begin() + name, directory.begin() + extra);
+
+    while (extra_end - extra >= 4) {
+      const uint64_t id = number(directory, extra, 2);
+      size_t field = extra + 4;
+      extra = field + number(directory, extra + 2, 2);
+      if (unlikely(extra > extra_end)) {
+        corrupted();
+      }
+      if (id != 0x0001) {
+        continue;
+      }
+      // zip64: only has the values which didn't fit above, in this order
+      for (FileSizeT *value :
+           {&entry.size, &entry.compressed_size, &entry.header_offset}) {
+        if (*value == 0xFFFFFFFF) {
+          *value = length(directory, field, 8);
+          field += 8;
+        }
+      }
+    }
+    entries.insert_or_assign(std::move(file_name), entry);
+    return next;
+  }
+
+  std::filesystem::path path;
+  FileSizeT file_size;
+  std::map<std::string, ZipEntry> entries;
+};
+
+#endif // HAVE_ZLIB
 
 // The same check as what the brotli executable does
 bool isBrotli(const std::filesystem::path &path) {
   return path.extension() == ".br";
 }
 
-// Catch a wrong or truncated file before touching the output
+// Catch a wrong or truncated file before touching the output. There is no size
+// for something like a pipe, where reading it will tell.
 void checkNewDataSize(const std::filesystem::path &path,
+                      std::optional<FileSizeT> actual,
                       const std::vector<TransferList::ByteSegments> &ranges) {
-  if (unlikely(!std::filesystem::exists(path))) {
-    throw IOException(path, "find");
-  }
   if (isBrotli(path)) {
 #ifdef HAVE_BROTLI
     return; // The size is only known after decompressing
@@ -755,22 +1258,22 @@ void checkNewDataSize(const std::filesystem::path &path,
                              path.string());
 #endif
   }
-  if (!std::filesystem::is_regular_file(path)) {
-    return; // A pipe, for example. Reading it will tell
+  if (!actual) {
+    return;
   }
-  const auto actual = static_cast<FileSizeT>(std::filesystem::file_size(path));
   FileSizeT expected = 0;
   for (const auto &range : ranges) {
     expected += range.size() * BLOCK_SIZE;
   }
-  if (unlikely(actual < expected)) {
+  if (unlikely(*actual < expected)) {
     throw std::runtime_error("New data file is truncated: " + path.string() +
-                             " has " + std::to_string(actual) + " of " +
+                             " has " + std::to_string(*actual) + " of " +
                              std::to_string(expected) + " bytes");
   }
-  if (unlikely(actual > expected)) {
-    std::cerr << "Warning: Ignoring " << actual - expected << " extra bytes in "
-              << path << ". Is this the right transfer list?" << std::endl;
+  if (unlikely(*actual > expected)) {
+    std::cerr << "Warning: Ignoring " << *actual - expected
+              << " extra bytes in " << path
+              << ". Is this the right transfer list?" << std::endl;
   }
 }
 
@@ -790,6 +1293,11 @@ void checkNewDataSize(const std::filesystem::path &path,
   std::cout << "Or only the directory to convert every partition in it, or "
                "several names like system,vendor,product."
             << std::endl;
+#ifdef HAVE_ZLIB
+  std::cout << "All of these take a ROM zip instead of the directory as well, "
+               "no need to extract it."
+            << std::endl;
+#endif
   exit(EXIT_SUCCESS);
 }
 
@@ -813,27 +1321,42 @@ public:
     }
   }
 
+#ifdef HAVE_ZLIB
+  // Same, but inside a zip. The image goes next to the zip.
+  Partition(std::shared_ptr<const ZipArchive> archive, const std::string &name)
+      : Partition(name + ".transfer.list", name + ".new.dat",
+                  archive->location().parent_path() / (name + ".img")) {
+    zip = std::move(archive);
+    if (zip->files().count(new_dat_file.string()) == 0) {
+      new_dat_file += ".br";
+    }
+  }
+#endif
+
   // Check whatever can be checked without writing anything
   void prepare() {
     TransferList transfer_list;
-    transfer_list.parse(transfer_list_file);
+    TextFile text = openTransferList();
+    transfer_list.parse(text);
     ranges = transfer_list.newRanges();
     image_size = transfer_list.max() * BLOCK_SIZE;
-    checkNewDataSize(new_dat_file, ranges);
+    checkNewDataSize(new_dat_file, newDataSize(), ranges);
     std::cout << "New file size: " << image_size << " bytes" << std::endl;
   }
 
   void convert() const {
-    InputFile input(new_dat_file);
+    std::unique_ptr<DataSource> input = openNewData();
+#ifdef HAVE_BROTLI
+    if (isBrotli(new_dat_file)) {
+      input = std::make_unique<BrotliSource>(std::move(input));
+    }
+#endif
     OutputImage image(output_img, image_size);
     try {
-#ifdef HAVE_BROTLI
-      if (isBrotli(new_dat_file)) {
-        decompressRanges(input, image, ranges);
-      } else
-#endif
-      {
-        copyRanges(input, image, ranges);
+      if (auto *file = dynamic_cast<InputFile *>(input.get())) {
+        copyRanges(*file, image, ranges);
+      } else {
+        streamRanges(*input, image, ranges);
       }
       image.close();
     } catch (...) {
@@ -848,25 +1371,71 @@ public:
   }
 
 private:
+  [[nodiscard]] TextFile openTransferList() const {
+#ifdef HAVE_ZLIB
+    if (zip) {
+      return {std::make_unique<std::istringstream>(
+                  zip->readText(transfer_list_file.string())),
+              transfer_list_file};
+    }
+#endif
+    return TextFile(transfer_list_file);
+  }
+
+  [[nodiscard]] std::unique_ptr<DataSource> openNewData() const {
+#ifdef HAVE_ZLIB
+    if (zip) {
+      return zip->open(new_dat_file.string());
+    }
+#endif
+    return std::make_unique<InputFile>(new_dat_file);
+  }
+
+  [[nodiscard]] std::optional<FileSizeT> newDataSize() const {
+#ifdef HAVE_ZLIB
+    if (zip) {
+      // Also find out now if it can't be read
+      zip->open(new_dat_file.string());
+      return zip->find(new_dat_file.string()).size;
+    }
+#endif
+    if (unlikely(!std::filesystem::exists(new_dat_file))) {
+      throw IOException(new_dat_file, "find");
+    }
+    if (!std::filesystem::is_regular_file(new_dat_file)) {
+      return std::nullopt;
+    }
+    return static_cast<FileSizeT>(std::filesystem::file_size(new_dat_file));
+  }
+
+#ifdef HAVE_ZLIB
+  // If set, the first two are names in it
+  std::shared_ptr<const ZipArchive> zip;
+#endif
   std::filesystem::path transfer_list_file, new_dat_file, output_img;
   std::vector<TransferList::ByteSegments> ranges;
   FileSizeT image_size = 0;
 };
 
-// Names of the partitions which have a transfer list in the directory
-std::set<std::string> findPartitions(const std::filesystem::path &directory) {
+// The name becomes a part of the output path, and a zip can have anything in
+// it. Control characters include NUL, which would cut the path short.
+bool isSafeName(const std::string &name) {
+  return std::none_of(name.begin(), name.end(), [](unsigned char c) {
+    return c < 0x20 || c == 0x7F || c == '/' || c == '\\' || c == ':';
+  });
+}
+
+// Names of the partitions which have a transfer list among the files
+std::set<std::string> findPartitions(const std::vector<std::string> &files) {
   constexpr std::string_view kSuffix = ".transfer.list";
   std::set<std::string> names;
-  for (const auto &entry : std::filesystem::directory_iterator(directory)) {
-    const std::string name = entry.path().filename().string();
-    if (name.size() > kSuffix.size() &&
-        name.compare(name.size() - kSuffix.size(), kSuffix.size(), kSuffix) ==
-            0) {
-      names.emplace(name.substr(0, name.size() - kSuffix.size()));
+  for (const auto &file : files) {
+    if (file.size() > kSuffix.size() &&
+        file.compare(file.size() - kSuffix.size(), kSuffix.size(), kSuffix) ==
+            0 &&
+        isSafeName(file)) {
+      names.emplace(file.substr(0, file.size() - kSuffix.size()));
     }
-  }
-  if (names.empty()) {
-    throw std::runtime_error("No transfer list found in " + directory.string());
   }
   return names;
 }
@@ -879,18 +1448,43 @@ std::vector<Partition> parseArguments(int argc, const char *argv[]) {
     usage(argv[0]);
   }
 
+  const std::filesystem::path input = argv[1];
+  const bool is_zip = isZip(input);
+
   // Scheme 1. The user provides all files
-  if (argc > 2 && std::filesystem::is_regular_file(argv[1], ec)) {
+  if (!is_zip && argc > 2 && std::filesystem::is_regular_file(input, ec)) {
     partitions.emplace_back(argv[1], argv[2],
                             argc == 4 ? argv[3] : DEFAULT_OUTPUT);
   }
 
-  // Scheme 2. The user provides a directory, and maybe partition names
-  else if (const std::filesystem::path directory = argv[1];
-           std::filesystem::is_directory(directory, ec)) {
+  // Scheme 2. The user provides a directory or a zip, and maybe partition names
+  else if (is_zip || std::filesystem::is_directory(input, ec)) {
+    std::vector<std::string> files;
+#ifdef HAVE_ZLIB
+    std::shared_ptr<const ZipArchive> zip;
+    if (is_zip) {
+      zip = std::make_shared<const ZipArchive>(input);
+      for (const auto &file : zip->files()) {
+        files.emplace_back(file.first);
+      }
+    }
+#else
+    if (is_zip) {
+      throw std::runtime_error("Built without zlib, extract it first: " +
+                               input.string());
+    }
+#endif
     std::set<std::string> names;
     if (argc == 2) {
-      names = findPartitions(directory);
+      if (!is_zip) {
+        for (const auto &file : std::filesystem::directory_iterator(input)) {
+          files.emplace_back(file.path().filename().string());
+        }
+      }
+      names = findPartitions(files);
+      if (names.empty()) {
+        throw std::runtime_error("No transfer list found in " + input.string());
+      }
     } else {
       const auto list = split(argv[2], ',');
       names.insert(list.begin(), list.end());
@@ -899,7 +1493,13 @@ std::vector<Partition> parseArguments(int argc, const char *argv[]) {
       usage(argv[0]);
     }
     for (const auto &name : names) {
-      partitions.emplace_back(directory, name);
+#ifdef HAVE_ZLIB
+      if (is_zip) {
+        partitions.emplace_back(zip, name);
+        continue;
+      }
+#endif
+      partitions.emplace_back(input, name);
     }
     if (argc == 4) {
       // One output can't hold several images
