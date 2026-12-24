@@ -49,11 +49,39 @@ if (Brotli_FOUND)
     target_link_libraries(${EXECUTABLE_NAME} Brotli::decoder)
 endif()
 
-# Find zlib for reading a ROM zip directly
-find_package(ZLIB)
-if (ZLIB_FOUND)
-    target_compile_definitions(${EXECUTABLE_NAME} PRIVATE HAVE_ZLIB)
-    target_link_libraries(${EXECUTABLE_NAME} ZLIB::ZLIB)
+# Find zlib for reading a ROM zip directly. Prefer zlib-ng, as it's about twice
+# as fast, which is most of the time for a ROM without brotli.
+option(FETCH_ZLIB_NG "Download and build zlib-ng if it isn't installed" OFF)
+find_path(ZLIB_NG_INCLUDE_DIR zlib-ng.h)
+find_library(ZLIB_NG_LIBRARY NAMES z-ng zlib-ng zlibstatic-ng)
+mark_as_advanced(ZLIB_NG_INCLUDE_DIR ZLIB_NG_LIBRARY)
+
+if(ZLIB_NG_INCLUDE_DIR AND ZLIB_NG_LIBRARY)
+    message(STATUS "zlib-ng found: ${ZLIB_NG_LIBRARY}")
+    target_compile_definitions(${EXECUTABLE_NAME} PRIVATE HAVE_ZLIB HAVE_ZLIB_NG)
+    target_include_directories(${EXECUTABLE_NAME} PRIVATE ${ZLIB_NG_INCLUDE_DIR})
+    target_link_libraries(${EXECUTABLE_NAME} ${ZLIB_NG_LIBRARY})
+elseif(FETCH_ZLIB_NG)
+    message(STATUS "Downloading zlib-ng")
+    include(FetchContent)
+    set(BUILD_SHARED_LIBS OFF)
+    set(BUILD_TESTING OFF)
+    set(ZLIB_COMPAT OFF)
+    set(WITH_GZFILEOP OFF)
+    FetchContent_Declare(zlib-ng
+        GIT_REPOSITORY https://github.com/zlib-ng/zlib-ng
+        GIT_TAG 12731092979c6d07f42da27da673a9f6c7b13586 # 2.3.3
+        EXCLUDE_FROM_ALL)
+    FetchContent_MakeAvailable(zlib-ng)
+    target_compile_definitions(${EXECUTABLE_NAME} PRIVATE HAVE_ZLIB HAVE_ZLIB_NG)
+    target_link_libraries(${EXECUTABLE_NAME} zlib-ng::zlibstatic)
+else()
+    find_package(ZLIB)
+    if(ZLIB_FOUND)
+        message(STATUS "zlib-ng not found, using zlib")
+        target_compile_definitions(${EXECUTABLE_NAME} PRIVATE HAVE_ZLIB)
+        target_link_libraries(${EXECUTABLE_NAME} ZLIB::ZLIB)
+    endif()
 endif()
 
 include(CheckIPOSupported)

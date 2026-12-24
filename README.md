@@ -8,6 +8,11 @@ This project uses `libbrotli` to enable inline brotli decompression. Please ensu
 
 `zlib` is needed to read ROM zips directly. Likewise, install `zlib1g-dev` for that.
 
+`zlib-ng` is used instead if it's installed (`zlib-ng` on Arch, `mingw-w64-ucrt-x86_64-zlib-ng` on MSYS2). It makes ROMs with a plain `.new.dat` about twice as fast to convert. If your system doesn't package it, let CMake download and build it:
+```
+cmake -DFETCH_ZLIB_NG=ON ..
+```
+
 ## Build
 Quite straightforward as it uses CMake.
 
