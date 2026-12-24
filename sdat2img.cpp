@@ -4,23 +4,36 @@
  *
  */
 
+// Must come before any system header: without it, off_t is 32-bit on x86
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
-#include <functional>
+#include <future>
 #include <iostream>
+#include <limits>
 #include <map>
-#include <ostream>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -29,17 +42,15 @@
 #include <brotli/decode.h>
 #endif
 
-#if defined _POSIX_C_SOURCE && _POSIX_C_SOURCE >= 200112L
-#define HAS_FADVISE
-#endif
-
-#ifdef HAS_FADVISE
+#if defined(__unix__) || defined(__APPLE__)
+#define HAS_POSIX_IO
 #include <fcntl.h>
 #include <unistd.h>
 #endif
 
 constexpr static std::string_view DEFAULT_OUTPUT = "system.img";
 constexpr static int BLOCK_SIZE = 4096;
+constexpr static size_t IO_BUFFER_SIZE = 4 * 1024 * 1024;
 using FileSizeT = std::fstream::off_type;
 
 // Define likely/unlikely based on the compiler used
@@ -57,7 +68,6 @@ struct TransferList {
   enum class Command { Erase, New, Zero };
   struct ByteSegments;
   using OperationsList = std::multimap<Command, ByteSegments>;
-  using ForEachCommand = std::function<void(Command, const ByteSegments &)>;
 
   struct ByteSegments {
   private:
@@ -66,19 +76,6 @@ struct TransferList {
 
   public:
     ByteSegments(FileSizeT begin, FileSizeT end) : _begin(begin), _end(end) {}
-
-    void writeToFile(std::istream &in, std::ostream &out) const {
-      FileSizeT block_count = _end - _begin;
-      std::cout << "Copying " << block_count << " blocks into position "
-                << _begin << "..." << std::endl;
-      out.seekp(_begin * BLOCK_SIZE, std::ios::beg);
-      while (block_count > 0) {
-        std::array<char, BLOCK_SIZE> buffer{};
-        in.read(buffer.data(), BLOCK_SIZE);
-        out.write(buffer.data(), BLOCK_SIZE);
-        block_count--;
-      }
-    }
 
     [[nodiscard]] FileSizeT end() const noexcept { return _end; }
     [[nodiscard]] FileSizeT begin() const noexcept { return _begin; }
@@ -94,8 +91,11 @@ private:
 public:
   // parser taking a transfer list file path.
   void parse(const std::filesystem::path &transfer_list_file);
-  inline void forEachCommand(const ForEachCommand &callbacks);
-  FileSizeT max();
+  // Highest block touched by any command, which is the size of the image.
+  [[nodiscard]] FileSizeT max() const;
+  // Ranges to fill from the new data file, in file order. Neighbours are
+  // merged, as the OTA tools split them every 1024 blocks.
+  [[nodiscard]] std::vector<ByteSegments> newRanges() const;
 
   // Convert string to Operations, throwing an error if invalid.
   static Command toOperations(const std::string &command) {
@@ -111,26 +111,16 @@ public:
   }
 };
 
-// std::ostream operator for TransferList::Command enum.
-std::ostream &operator<<(std::ostream &self,
-                         const TransferList::Command &operation) {
-  switch (operation) {
-  case TransferList::Command::Erase:
-    return self << "erase";
-  case TransferList::Command::New:
-    return self << "new";
-  case TransferList::Command::Zero:
-    return self << "zero";
-  }
-  return self;
-}
-
 // Declare a exception within file operations failure
 class IOException : public std::runtime_error {
 public:
   explicit IOException(const std::filesystem::path &path,
                        const std::string &message)
       : std::runtime_error("Couldn't " + message + " file: " + path.string()) {}
+  IOException(const std::filesystem::path &path, const std::string &message,
+              int error)
+      : std::runtime_error("Couldn't " + message + " file: " + path.string() +
+                           ": " + std::strerror(error)) {}
 };
 
 // Represent a text file with lines
@@ -294,26 +284,494 @@ void TransferList::parse(const std::filesystem::path &transfer_list_file) {
     const auto command = toOperations(split_line[0]);
 
     for (size_t i = 0; i < nums.size(); i += 2) {
+      ABORT_PARSING_IF(transfer_list, nums[i] < 0 || nums[i + 1] < nums[i]);
+      ABORT_PARSING_IF(transfer_list,
+                       nums[i + 1] >
+                           std::numeric_limits<FileSizeT>::max() / BLOCK_SIZE);
       commands.emplace(command,
                        TransferList::ByteSegments(nums[i], nums[i + 1]));
     }
   }
+  ABORT_PARSING_IF(transfer_list, commands.empty());
   std::cout << "Parsed " << commands.size() << " commands" << std::endl;
 }
 
-void TransferList::forEachCommand(const ForEachCommand &callbacks) {
-  // Commands is reversed, so we need to use cbegin, cend
-  for (const auto &it : commands) {
-    callbacks(it.first, it.second);
-  }
-}
-
-FileSizeT TransferList::max() {
+FileSizeT TransferList::max() const {
   return std::max_element(commands.begin(), commands.end(),
                           [](const auto &a, const auto &b) {
                             return a.second.end() < b.second.end();
                           })
       ->second.end();
+}
+
+std::vector<TransferList::ByteSegments> TransferList::newRanges() const {
+  std::vector<ByteSegments> ranges;
+  // Equal keys of a multimap keep their insertion order
+  const auto [first, last] = commands.equal_range(Command::New);
+  for (auto it = first; it != last; ++it) {
+    const ByteSegments &seg = it->second;
+    if (!ranges.empty() && ranges.back().end() == seg.begin()) {
+      ranges.back() = ByteSegments(ranges.back().begin(), seg.end());
+    } else {
+      ranges.emplace_back(seg);
+    }
+  }
+  return ranges;
+}
+
+#ifdef HAS_POSIX_IO
+
+// Sequential reader for the new data file
+class InputFile {
+public:
+  explicit InputFile(const std::filesystem::path &path)
+      : path(path), fd(open(path.c_str(), O_RDONLY)) {
+    if (unlikely(fd < 0)) {
+      throw IOException(path, "open", errno);
+    }
+#ifdef POSIX_FADV_SEQUENTIAL
+    // Only a hint, so failing (on a pipe, for example) is fine. No WILLNEED:
+    // that would read everything in, even if it ends up being reflinked.
+    posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+  }
+  ~InputFile() { close(fd); }
+  InputFile(const InputFile &) = delete;
+  InputFile &operator=(const InputFile &) = delete;
+
+  // Returns less than size only at the end of file
+  size_t read(uint8_t *data, size_t size) {
+    size_t done = 0;
+    while (done < size) {
+      const ssize_t ret = ::read(fd, data + done, size - done);
+      if (ret < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        throw IOException(path, "read", errno);
+      }
+      if (ret == 0) {
+        break;
+      }
+      done += static_cast<size_t>(ret);
+    }
+    return done;
+  }
+
+private:
+  friend class OutputImage;
+  std::filesystem::path path;
+  int fd;
+};
+
+// The image being written. Blocks that are never written stay as holes.
+class OutputImage {
+public:
+  OutputImage(const std::filesystem::path &path, FileSizeT size)
+      : path(path), fd(open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666)) {
+    if (unlikely(fd < 0)) {
+      throw IOException(path, "open", errno);
+    }
+    if (unlikely(ftruncate(fd, size) != 0)) {
+      const int error = errno;
+      discard();
+      throw IOException(path, "resize", error);
+    }
+  }
+  ~OutputImage() {
+    if (fd >= 0) {
+      ::close(fd);
+    }
+  }
+  OutputImage(const OutputImage &) = delete;
+  OutputImage &operator=(const OutputImage &) = delete;
+
+  void write(const uint8_t *data, size_t size, FileSizeT offset) {
+    while (size > 0) {
+      const ssize_t ret = pwrite(fd, data, size, offset);
+      if (ret < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        throw IOException(path, "write", errno);
+      }
+      data += ret;
+      size -= static_cast<size_t>(ret);
+      offset += ret;
+    }
+  }
+
+  // Copies from the current position of the input inside the kernel, which
+  // shares the blocks instead on filesystems with reflinks (btrfs, XFS).
+  // Returns the bytes copied, and leaves the rest to the caller: either this
+  // isn't supported here, or read()/write() will report the actual error.
+  FileSizeT copyFrom([[maybe_unused]] InputFile &input,
+                     [[maybe_unused]] FileSizeT offset,
+                     [[maybe_unused]] FileSizeT size) {
+    FileSizeT done = 0;
+#ifdef HAVE_COPY_FILE_RANGE
+    constexpr FileSizeT kMaxChunk = 1024 * 1024 * 1024;
+    while (done < size) {
+      off_t position = offset + done;
+      const ssize_t ret = copy_file_range(
+          input.fd, nullptr, fd, &position,
+          static_cast<size_t>(std::min(size - done, kMaxChunk)), 0);
+      if (ret < 0 && errno == EINTR) {
+        continue;
+      }
+      if (ret <= 0) {
+        break;
+      }
+      done += ret;
+    }
+#endif
+    return done;
+  }
+
+  void close() {
+    const int ret = ::close(fd);
+    fd = -1;
+    if (unlikely(ret != 0)) {
+      throw IOException(path, "close", errno);
+    }
+  }
+
+  // Don't leave a half-written image behind
+  void discard() noexcept {
+    if (fd >= 0) {
+      ::close(fd);
+      fd = -1;
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+  }
+
+private:
+  std::filesystem::path path;
+  int fd;
+};
+
+#else // HAS_POSIX_IO
+
+class InputFile {
+public:
+  explicit InputFile(const std::filesystem::path &path)
+      : path(path), file(path, std::ios::binary) {
+    if (unlikely(!file)) {
+      throw IOException(path, "open");
+    }
+  }
+
+  size_t read(uint8_t *data, size_t size) {
+    file.read(reinterpret_cast<char *>(data),
+              static_cast<std::streamsize>(size));
+    if (unlikely(file.bad())) {
+      throw IOException(path, "read");
+    }
+    return static_cast<size_t>(file.gcount());
+  }
+
+private:
+  std::filesystem::path path;
+  std::ifstream file;
+};
+
+class OutputImage {
+public:
+  OutputImage(const std::filesystem::path &path, FileSizeT size)
+      : path(path), image_size(size), file(path, std::ios::binary) {
+    if (unlikely(!file)) {
+      throw IOException(path, "open");
+    }
+  }
+
+  void write(const uint8_t *data, size_t size, FileSizeT offset) {
+    file.seekp(offset, std::ios::beg);
+    file.write(reinterpret_cast<const char *>(data),
+               static_cast<std::streamsize>(size));
+    if (unlikely(!file)) {
+      throw IOException(path, "write");
+    }
+  }
+
+  FileSizeT copyFrom(InputFile & /*input*/, FileSizeT /*offset*/,
+                     FileSizeT /*size*/) {
+    return 0;
+  }
+
+  void close() {
+    file.close();
+    if (unlikely(!file)) {
+      throw IOException(path, "close");
+    }
+    std::filesystem::resize_file(path, image_size);
+  }
+
+  void discard() noexcept {
+    std::error_code ec;
+    file.close();
+    std::filesystem::remove(path, ec);
+  }
+
+private:
+  std::filesystem::path path;
+  FileSizeT image_size;
+  std::ofstream file;
+};
+
+#endif // HAS_POSIX_IO
+
+// Fill the ranges from an uncompressed new data file
+void copyRanges(InputFile &input, OutputImage &image,
+                const std::vector<TransferList::ByteSegments> &ranges) {
+  std::vector<uint8_t> buffer;
+  for (const auto &range : ranges) {
+    FileSizeT offset = range.begin() * BLOCK_SIZE;
+    const FileSizeT end = range.end() * BLOCK_SIZE;
+
+    offset += image.copyFrom(input, offset, end - offset);
+    while (offset < end) {
+      buffer.resize(IO_BUFFER_SIZE);
+      const size_t size =
+          input.read(buffer.data(), static_cast<size_t>(std::min<FileSizeT>(
+                                        end - offset, IO_BUFFER_SIZE)));
+      if (unlikely(size == 0)) {
+        throw std::runtime_error("New data file is truncated");
+      }
+      image.write(buffer.data(), size, offset);
+      offset += static_cast<FileSizeT>(size);
+    }
+  }
+}
+
+#ifdef HAVE_BROTLI
+
+// Spreads a contiguous stream of data over the ranges of the image
+class RangeWriter {
+public:
+  RangeWriter(OutputImage &image,
+              const std::vector<TransferList::ByteSegments> &ranges)
+      : image(image), range(ranges.begin()), last(ranges.end()) {}
+
+  void write(const uint8_t *data, size_t size) {
+    while (size > 0 && range != last) {
+      const FileSizeT room = range->size() * BLOCK_SIZE - filled;
+      const auto chunk =
+          static_cast<size_t>(std::min(room, static_cast<FileSizeT>(size)));
+      image.write(data, chunk, range->begin() * BLOCK_SIZE + filled);
+      data += chunk;
+      size -= chunk;
+      filled += static_cast<FileSizeT>(chunk);
+      if (filled == range->size() * BLOCK_SIZE) {
+        ++range;
+        filled = 0;
+      }
+    }
+    extra += size;
+  }
+
+  // Whether every range has been filled
+  [[nodiscard]] bool done() const noexcept { return range == last; }
+  // Bytes that had no range to go to
+  [[nodiscard]] size_t extraBytes() const noexcept { return extra; }
+
+private:
+  OutputImage &image;
+  std::vector<TransferList::ByteSegments>::const_iterator range, last;
+  FileSizeT filled = 0;
+  size_t extra = 0;
+};
+
+// Writes on its own thread, so that decoding rarely has to wait for the disk
+class BackgroundWriter {
+public:
+  explicit BackgroundWriter(RangeWriter &writer) : writer(writer) {
+    for (auto &buffer : buffers) {
+      buffer.data.resize(IO_BUFFER_SIZE);
+    }
+    thread = std::thread(&BackgroundWriter::run, this);
+  }
+  ~BackgroundWriter() { stop(); }
+  BackgroundWriter(const BackgroundWriter &) = delete;
+  BackgroundWriter &operator=(const BackgroundWriter &) = delete;
+
+  // Get a free buffer of IO_BUFFER_SIZE. Throws if a previous write failed.
+  uint8_t *acquire() {
+    std::unique_lock<std::mutex> lock(mutex);
+    changed.wait(lock, [this] { return queued < buffers.size() || error; });
+    if (unlikely(error != nullptr)) {
+      std::rethrow_exception(error);
+    }
+    return buffers[head].data.data();
+  }
+
+  // Queue the acquired buffer for writing
+  void submit(size_t size) {
+    {
+      const std::lock_guard<std::mutex> lock(mutex);
+      buffers[head].size = size;
+      head = (head + 1) % buffers.size();
+      ++queued;
+    }
+    changed.notify_all();
+  }
+
+  // Wait for everything to be written. Throws if that failed.
+  void finish() {
+    stop();
+    if (unlikely(error != nullptr)) {
+      std::rethrow_exception(error);
+    }
+  }
+
+private:
+  struct Buffer {
+    std::vector<uint8_t> data;
+    size_t size = 0;
+  };
+
+  void stop() {
+    {
+      const std::lock_guard<std::mutex> lock(mutex);
+      stopping = true;
+    }
+    changed.notify_all();
+    if (thread.joinable()) {
+      thread.join();
+    }
+  }
+
+  void run() {
+    for (size_t tail = 0;; tail = (tail + 1) % buffers.size()) {
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock, [this] { return queued > 0 || stopping; });
+        if (queued == 0) {
+          return;
+        }
+      }
+      std::exception_ptr failure;
+      try {
+        writer.write(buffers[tail].data.data(), buffers[tail].size);
+      } catch (...) {
+        failure = std::current_exception();
+      }
+      {
+        const std::lock_guard<std::mutex> lock(mutex);
+        --queued;
+        error = failure;
+      }
+      changed.notify_all();
+      if (unlikely(failure != nullptr)) {
+        return;
+      }
+    }
+  }
+
+  RangeWriter &writer;
+  std::array<Buffer, 4> buffers;
+  size_t head = 0;
+  size_t queued = 0;
+  bool stopping = false;
+  std::exception_ptr error;
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::thread thread;
+};
+
+// Fill the ranges from a brotli compressed new data file
+void decompressRanges(InputFile &input, OutputImage &image,
+                      const std::vector<TransferList::ByteSegments> &ranges) {
+  const std::unique_ptr<BrotliDecoderState,
+                        decltype(&BrotliDecoderDestroyInstance)>
+      state(BrotliDecoderCreateInstance(nullptr, nullptr, nullptr),
+            &BrotliDecoderDestroyInstance);
+  if (unlikely(!state)) {
+    throw std::bad_alloc();
+  }
+
+  RangeWriter writer(image, ranges);
+  BackgroundWriter background(writer);
+  std::vector<uint8_t> compressed(IO_BUFFER_SIZE);
+  size_t available_in = 0;
+  const uint8_t *next_in = nullptr;
+  BrotliDecoderResult result = BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT;
+
+  while (result != BROTLI_DECODER_RESULT_SUCCESS) {
+    uint8_t *next_out = background.acquire();
+    size_t available_out = IO_BUFFER_SIZE;
+
+    do {
+      if (result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT) {
+        next_in = compressed.data();
+        available_in = input.read(compressed.data(), compressed.size());
+        if (unlikely(available_in == 0)) {
+          throw std::runtime_error("Brotli data is truncated");
+        }
+      }
+      result =
+          BrotliDecoderDecompressStream(state.get(), &available_in, &next_in,
+                                        &available_out, &next_out, nullptr);
+    } while (result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT);
+
+    if (unlikely(result == BROTLI_DECODER_RESULT_ERROR)) {
+      throw std::runtime_error(
+          std::string("Brotli data is corrupted: ") +
+          BrotliDecoderErrorString(BrotliDecoderGetErrorCode(state.get())));
+    }
+    background.submit(IO_BUFFER_SIZE - available_out);
+  }
+  background.finish();
+
+  if (unlikely(!writer.done())) {
+    throw std::runtime_error(
+        "New data file is shorter than what the transfer list needs");
+  }
+  if (unlikely(writer.extraBytes() > 0)) {
+    std::cerr << "Warning: Ignored " << writer.extraBytes()
+              << " extra bytes of new data. Is this the right transfer list?"
+              << std::endl;
+  }
+}
+
+#endif // HAVE_BROTLI
+
+// The same check as what the brotli executable does
+bool isBrotli(const std::filesystem::path &path) {
+  return path.extension() == ".br";
+}
+
+// Catch a wrong or truncated file before touching the output
+void checkNewDataSize(const std::filesystem::path &path,
+                      const std::vector<TransferList::ByteSegments> &ranges) {
+  if (unlikely(!std::filesystem::exists(path))) {
+    throw IOException(path, "find");
+  }
+  if (isBrotli(path)) {
+#ifdef HAVE_BROTLI
+    return; // The size is only known after decompressing
+#else
+    throw std::runtime_error("Built without brotli, decompress it first: " +
+                             path.string());
+#endif
+  }
+  if (!std::filesystem::is_regular_file(path)) {
+    return; // A pipe, for example. Reading it will tell
+  }
+  const auto actual = static_cast<FileSizeT>(std::filesystem::file_size(path));
+  FileSizeT expected = 0;
+  for (const auto &range : ranges) {
+    expected += range.size() * BLOCK_SIZE;
+  }
+  if (unlikely(actual < expected)) {
+    throw std::runtime_error("New data file is truncated: " + path.string() +
+                             " has " + std::to_string(actual) + " of " +
+                             std::to_string(expected) + " bytes");
+  }
+  if (unlikely(actual > expected)) {
+    std::cerr << "Warning: Ignoring " << actual - expected << " extra bytes in "
+              << path << ". Is this the right transfer list?" << std::endl;
+  }
 }
 
 [[noreturn]] void usage(const char *exe) {
@@ -329,140 +787,126 @@ FileSizeT TransferList::max() {
   std::cout << "If you are lazy, then just provide directory and filename, I "
                "will try to auto detect them."
             << std::endl;
+  std::cout << "Or only the directory to convert every partition in it, or "
+               "several names like system,vendor,product."
+            << std::endl;
   exit(EXIT_SUCCESS);
 }
 
-#ifdef HAVE_BROTLI
-
-class BrotliManager {
+// A transfer list and data file pair, and the image to make from them
+class Partition {
 public:
-  BrotliManager(const std::filesystem::path &input_file)
-      : file_path(input_file) {}
+  Partition(std::filesystem::path transfer_list_file,
+            std::filesystem::path new_dat_file,
+            std::filesystem::path output_img)
+      : transfer_list_file(std::move(transfer_list_file)),
+        new_dat_file(std::move(new_dat_file)),
+        output_img(std::move(output_img)) {}
 
-  bool isValidBrotli() const {
-    // TODO: Check actual, for now we are doing the same as the brotli
-    // executable does Checking the br file extension.
-    return file_path.filename().extension() == ".br";
+  // Guess the file names from the directory and the partition name
+  Partition(const std::filesystem::path &directory, const std::string &name)
+      : Partition(directory / (name + ".transfer.list"),
+                  directory / (name + ".new.dat"),
+                  directory / (name + ".img")) {
+    if (!std::filesystem::exists(new_dat_file)) {
+      new_dat_file += ".br";
+    }
   }
-  bool decompress(const std::filesystem::path &output_file) const {
-    // Open the input file in binary mode
-    std::ifstream file(file_path, std::ios::binary | std::ios::ate);
 
-    if (unlikely(!file.is_open())) {
-      std::cerr << "Error opening input file: " << file_path << std::endl;
-      return false;
-    }
+  // Check whatever can be checked without writing anything
+  void prepare() {
+    TransferList transfer_list;
+    transfer_list.parse(transfer_list_file);
+    ranges = transfer_list.newRanges();
+    image_size = transfer_list.max() * BLOCK_SIZE;
+    checkNewDataSize(new_dat_file, ranges);
+    std::cout << "New file size: " << image_size << " bytes" << std::endl;
+  }
 
-    // Get the size of the file and read the content
-    std::ifstream::pos_type file_size = file.tellg();
-    file.seekg(0, std::ios::beg);
-
-    std::vector<uint8_t> compressed_data(file_size);
-    file.read(reinterpret_cast<char *>(compressed_data.data()), file_size);
-
-    if (unlikely(!file)) {
-      std::cerr << "Error reading input file: " << file_path << std::endl;
-      return false;
-    }
-
-    // Initialize the Brotli decoder
-    BrotliDecoderState *state =
-        BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
-    if (unlikely(!state)) {
-      std::cerr << "Error creating Brotli decoder state." << std::endl;
-      return false;
-    }
-
-    // Prepare output file
-    std::ofstream output(output_file, std::ios::binary);
-    if (unlikely(!output.is_open())) {
-      std::cerr << "Error opening output file: " << output_file << std::endl;
-      BrotliDecoderDestroyInstance(state);
-      return false;
-    }
-
-    // Decompression buffer
-    const size_t kBufferSize = 4096;
-    std::vector<uint8_t> output_buffer(kBufferSize);
-
-    size_t input_pos = 0;
-    size_t available_out = kBufferSize;
-    uint8_t *output_ptr = output_buffer.data();
-
-    // Decompress the data
-    BrotliDecoderResult result = BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT;
-
-    while (result != BROTLI_DECODER_RESULT_SUCCESS &&
-           result != BROTLI_DECODER_RESULT_ERROR) {
-      size_t available_in = compressed_data.size() - input_pos;
-      const uint8_t *next_in = compressed_data.data() + input_pos;
-      result = BrotliDecoderDecompressStream(
-          state, &available_in, &next_in, &available_out, &output_ptr, nullptr);
-
-      // Write the decompressed data to the output file
-      if (output_ptr != output_buffer.data()) {
-        output.write(reinterpret_cast<char *>(output_buffer.data()),
-                     kBufferSize - available_out);
-        available_out = kBufferSize;
-        output_ptr = output_buffer.data();
+  void convert() const {
+    InputFile input(new_dat_file);
+    OutputImage image(output_img, image_size);
+    try {
+#ifdef HAVE_BROTLI
+      if (isBrotli(new_dat_file)) {
+        decompressRanges(input, image, ranges);
+      } else
+#endif
+      {
+        copyRanges(input, image, ranges);
       }
-
-      // Move the input position
-      input_pos += (compressed_data.size() - available_in - input_pos);
+      image.close();
+    } catch (...) {
+      image.discard();
+      throw;
     }
+  }
 
-    // Final check for success
-    if (result == BROTLI_DECODER_RESULT_SUCCESS) {
-      std::cout << "Decompression successful." << std::endl;
-    } else {
-      std::cerr << "Decompression failed with error code: "
-                << BrotliDecoderGetErrorCode(state) << std::endl;
-    }
-
-    // Clean up
-    BrotliDecoderDestroyInstance(state);
-    return result == BROTLI_DECODER_RESULT_SUCCESS;
+  void setOutput(const std::filesystem::path &path) { output_img = path; }
+  [[nodiscard]] const std::filesystem::path &output() const noexcept {
+    return output_img;
   }
 
 private:
-  std::filesystem::path file_path;
+  std::filesystem::path transfer_list_file, new_dat_file, output_img;
+  std::vector<TransferList::ByteSegments> ranges;
+  FileSizeT image_size = 0;
 };
 
-#endif
+// Names of the partitions which have a transfer list in the directory
+std::set<std::string> findPartitions(const std::filesystem::path &directory) {
+  constexpr std::string_view kSuffix = ".transfer.list";
+  std::set<std::string> names;
+  for (const auto &entry : std::filesystem::directory_iterator(directory)) {
+    const std::string name = entry.path().filename().string();
+    if (name.size() > kSuffix.size() &&
+        name.compare(name.size() - kSuffix.size(), kSuffix.size(), kSuffix) ==
+            0) {
+      names.emplace(name.substr(0, name.size() - kSuffix.size()));
+    }
+  }
+  if (names.empty()) {
+    throw std::runtime_error("No transfer list found in " + directory.string());
+  }
+  return names;
+}
 
-int main(int argc, const char *argv[]) {
-  std::filesystem::path transfer_list_file, new_dat_file, output_img;
-  int block_count = 0;
+std::vector<Partition> parseArguments(int argc, const char *argv[]) {
+  std::vector<Partition> partitions;
   std::error_code ec;
 
-  if (argc != 4 && argc != 3) {
+  if (argc < 2 || argc > 4) {
     usage(argv[0]);
   }
 
   // Scheme 1. The user provides all files
-  if (std::filesystem::is_regular_file(argv[1], ec)) {
-    transfer_list_file = argv[1];
-    new_dat_file = argv[2];
-    if (argc == 3) {
-      output_img = DEFAULT_OUTPUT;
-    } else {
-      output_img = argv[3];
-    }
+  if (argc > 2 && std::filesystem::is_regular_file(argv[1], ec)) {
+    partitions.emplace_back(argv[1], argv[2],
+                            argc == 4 ? argv[3] : DEFAULT_OUTPUT);
   }
 
-  // Scheme 2. The user provides a directory and filename
-  else if (const std::filesystem::path dirObj = argv[1];
-           std::filesystem::is_directory(dirObj)) {
-    const std::string commonPrefix = argv[2];
-    transfer_list_file = dirObj / (commonPrefix + ".transfer.list");
-    new_dat_file = dirObj / (commonPrefix + ".new.dat");
-    if (!std::filesystem::exists(new_dat_file)) {
-      new_dat_file = dirObj / (commonPrefix + ".new.dat.br");
-    }
-    if (argc == 3) {
-      output_img = dirObj / (commonPrefix + ".img");
+  // Scheme 2. The user provides a directory, and maybe partition names
+  else if (const std::filesystem::path directory = argv[1];
+           std::filesystem::is_directory(directory, ec)) {
+    std::set<std::string> names;
+    if (argc == 2) {
+      names = findPartitions(directory);
     } else {
-      output_img = argv[3];
+      const auto list = split(argv[2], ',');
+      names.insert(list.begin(), list.end());
+    }
+    if (names.empty()) {
+      usage(argv[0]);
+    }
+    for (const auto &name : names) {
+      partitions.emplace_back(directory, name);
+    }
+    if (argc == 4) {
+      // One output can't hold several images
+      if (partitions.size() != 1) {
+        usage(argv[0]);
+      }
+      partitions.front().setOutput(argv[3]);
     }
   }
 
@@ -470,98 +914,79 @@ int main(int argc, const char *argv[]) {
   else {
     usage(argv[0]);
   }
+  return partitions;
+}
 
-  typedef const int cint;
-#ifdef HAS_FADVISE
-  cint fd = open(new_dat_file.c_str(), O_RDONLY);
-  if (fd != -1) {
-    cint rc =
-        posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL | POSIX_FADV_WILLNEED);
-    if (rc != 0) {
-      std::cerr << "Warning: Failed to set file advise: " << strerror(errno)
-                << std::endl;
+// Returns false if the user wants to keep any of the existing images
+bool confirmOverwrite(const std::vector<Partition> &partitions) {
+  std::vector<std::filesystem::path> existing;
+  std::error_code ec;
+
+  for (const auto &partition : partitions) {
+    if (!std::filesystem::exists(partition.output(), ec)) {
+      continue;
     }
-    close(fd);
-  }
-#endif
-
-#ifdef HAVE_BROTLI
-  BrotliManager brotli_manager(new_dat_file);
-  if (!brotli_manager.isValidBrotli()) {
-    std::cerr << "Warning: The input file " << new_dat_file
-              << " is not a valid Brotli-compressed file." << std::endl;
-  } else {
-    std::cout << "Decompressing Brotli-compressed file to "
-              << new_dat_file.replace_extension() << " ... ";
-    // Remove the excepted .br suffix
-    if (!brotli_manager.decompress(new_dat_file)) {
-      return EXIT_FAILURE;
-    }
-  }
-#endif
-
-  TransferList tlist;
-
-  try {
-    tlist.parse(transfer_list_file);
-  } catch (const std::exception &e) {
-    std::cerr << "Error: " << e.what() << std::endl;
-    return EXIT_FAILURE;
-  }
-
-  if (std::filesystem::exists(output_img, ec)) {
-    std::cerr << "Error: The output file " << output_img << " already exists."
-              << std::endl;
+    std::cerr << "Error: The output file " << partition.output()
+              << " already exists." << std::endl;
 
     std::cout << "Do you want to overwrite it? (y/N): ";
     std::string answer;
     std::cin >> answer;
     if (answer != "y" && answer != "Y") {
       std::cerr << "Aborting..." << std::endl;
-      return EXIT_FAILURE;
-    } else {
-      std::filesystem::remove(output_img, ec);
-      if (ec) {
-        std::cerr << "Error: Could not remove file " << output_img << ": "
-                  << ec.message() << std::endl;
-        return EXIT_FAILURE;
-      }
+      return false;
     }
+    existing.emplace_back(partition.output());
   }
 
-  std::ofstream output(output_img, std::ios::binary);
-  if (unlikely(!output)) {
-    std::cerr << "Error: Could not open file " << output_img << std::endl;
+  // Only remove them once everything has been answered
+  for (const auto &path : existing) {
+    std::filesystem::remove(path, ec);
+    if (ec) {
+      std::cerr << "Error: Could not remove file " << path << ": "
+                << ec.message() << std::endl;
+      return false;
+    }
+  }
+  return true;
+}
+
+int main(int argc, const char *argv[]) {
+  std::vector<Partition> partitions;
+
+  try {
+    partitions = parseArguments(argc, argv);
+    for (auto &partition : partitions) {
+      partition.prepare();
+    }
+  } catch (const std::exception &e) {
+    std::cerr << "Error: " << e.what() << std::endl;
     return EXIT_FAILURE;
   }
 
-  std::ifstream input_dat(new_dat_file, std::ios::binary);
-  if (unlikely(!input_dat)) {
-    std::cerr << "Error: Could not open file " << new_dat_file << std::endl;
+  if (!confirmOverwrite(partitions)) {
     return EXIT_FAILURE;
   }
 
-  // Calculate total number of blocks
-  FileSizeT max_file_size = tlist.max() * BLOCK_SIZE;
-  std::cout << "New file size: " << max_file_size << " bytes" << std::endl;
+  // A brotli stream can only be decoded by one thread, but every partition has
+  // its own.
+  std::vector<std::future<void>> jobs;
+  for (const auto &partition : partitions) {
+    jobs.emplace_back(
+        std::async(std::launch::async, &Partition::convert, &partition));
+  }
 
-  tlist.forEachCommand([&](const TransferList::Command c,
-                           const TransferList::ByteSegments &seg) {
-    switch (c) {
-    case TransferList::Command::New: {
-      seg.writeToFile(input_dat, output);
-      break;
+  int status = EXIT_SUCCESS;
+  for (size_t i = 0; i < jobs.size(); ++i) {
+    try {
+      jobs[i].get();
+      std::cout << "Done! Output image: " << partitions[i].output()
+                << std::endl;
+    } catch (const std::exception &e) {
+      std::cerr << "Error: " << partitions[i].output() << ": " << e.what()
+                << std::endl;
+      status = EXIT_FAILURE;
     }
-    default:
-      std::cout << "Skipping command " << c << "..." << std::endl;
-    }
-  });
-
-  output.close();
-  input_dat.close();
-
-  std::filesystem::resize_file(output_img, max_file_size);
-  std::cout << "Done! Output image: " << output_img << std::endl;
-
-  return 0;
+  }
+  return status;
 }
