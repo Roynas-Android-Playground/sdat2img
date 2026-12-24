@@ -739,6 +739,118 @@ void streamRanges(DataSource &input, OutputImage &image,
   }
 }
 
+// Reads a source on its own thread, so that decoding rarely has to wait for the
+// disk. Starts on the first use.
+class ReadAhead {
+public:
+  explicit ReadAhead(std::unique_ptr<DataSource> source)
+      : source(std::move(source)) {}
+  ~ReadAhead() { stop(); }
+  ReadAhead(const ReadAhead &) = delete;
+  ReadAhead &operator=(const ReadAhead &) = delete;
+
+  struct Chunk {
+    const uint8_t *data = nullptr;
+    size_t size = 0;
+  };
+
+  // Get more data, which is valid until the next call. Empty at the end.
+  Chunk next() {
+    if (!thread.joinable()) {
+      for (auto &buffer : buffers) {
+        buffer.data.resize(IO_BUFFER_SIZE);
+      }
+      thread = std::thread(&ReadAhead::run, this);
+    }
+    std::unique_lock<std::mutex> lock(mutex);
+    if (in_use) {
+      in_use = false;
+      head = (head + 1) % buffers.size();
+      --filled;
+      changed.notify_all();
+    }
+    changed.wait(lock, [this] { return filled > 0 || ended; });
+    if (filled == 0) {
+      if (unlikely(error != nullptr)) {
+        std::rethrow_exception(error);
+      }
+      return {};
+    }
+    in_use = true;
+    return {buffers[head].data.data(), buffers[head].size};
+  }
+
+  // See DataSource::finish()
+  void finish() {
+    stop();
+    if (unlikely(error != nullptr)) {
+      std::rethrow_exception(error);
+    }
+    source->finish();
+  }
+
+private:
+  struct Buffer {
+    std::vector<uint8_t> data;
+    size_t size = 0;
+  };
+
+  void stop() {
+    {
+      const std::lock_guard<std::mutex> lock(mutex);
+      stopping = true;
+    }
+    changed.notify_all();
+    if (thread.joinable()) {
+      thread.join();
+    }
+  }
+
+  void run() {
+    bool more = true;
+    for (size_t tail = 0; more; tail = (tail + 1) % buffers.size()) {
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock,
+                     [this] { return filled < buffers.size() || stopping; });
+        if (stopping) {
+          return;
+        }
+      }
+      size_t size = 0;
+      std::exception_ptr failure;
+      try {
+        size = source->read(buffers[tail].data.data(), IO_BUFFER_SIZE);
+      } catch (...) {
+        failure = std::current_exception();
+      }
+      more = size == IO_BUFFER_SIZE;
+      {
+        const std::lock_guard<std::mutex> lock(mutex);
+        if (size > 0) {
+          buffers[tail].size = size;
+          ++filled;
+        }
+        error = failure;
+        ended = !more;
+      }
+      changed.notify_all();
+    }
+  }
+
+  std::unique_ptr<DataSource> source;
+  std::array<Buffer, 4> buffers;
+  size_t head = 0;
+  size_t filled = 0;
+  bool in_use = false;
+  bool ended = false;
+  bool stopping = false;
+  std::exception_ptr error;
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::thread thread;
+};
+
 #ifdef HAVE_BROTLI
 
 // Decompresses what it reads from another source
@@ -747,8 +859,7 @@ public:
   explicit BrotliSource(std::unique_ptr<DataSource> source)
       : input(std::move(source)),
         state(BrotliDecoderCreateInstance(nullptr, nullptr, nullptr),
-              &BrotliDecoderDestroyInstance),
-        compressed(IO_BUFFER_SIZE) {
+              &BrotliDecoderDestroyInstance) {
     if (unlikely(!state)) {
       throw std::bad_alloc();
     }
@@ -758,8 +869,9 @@ public:
     size_t available_out = size;
     while (available_out > 0 && result != BROTLI_DECODER_RESULT_SUCCESS) {
       if (result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT) {
-        next_in = compressed.data();
-        available_in = input->read(compressed.data(), compressed.size());
+        const auto chunk = input.next();
+        next_in = chunk.data;
+        available_in = chunk.size;
         if (unlikely(available_in == 0)) {
           throw std::runtime_error("Brotli data is truncated");
         }
@@ -775,13 +887,12 @@ public:
     return size - available_out;
   }
 
-  void finish() override { input->finish(); }
+  void finish() override { input.finish(); }
 
 private:
-  std::unique_ptr<DataSource> input;
+  ReadAhead input;
   std::unique_ptr<BrotliDecoderState, decltype(&BrotliDecoderDestroyInstance)>
       state;
-  std::vector<uint8_t> compressed;
   size_t available_in = 0;
   const uint8_t *next_in = nullptr;
   BrotliDecoderResult result = BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT;
@@ -815,16 +926,37 @@ struct ZipEntry {
   FileSizeT header_offset = 0;
 };
 
+// Reads the given size from the current position of a file
+class FileSlice : public DataSource {
+public:
+  FileSlice(std::unique_ptr<InputFile> file, FileSizeT size)
+      : file(std::move(file)), left(size) {}
+
+  size_t read(uint8_t *data, size_t size) override {
+    size = static_cast<size_t>(std::min(left, static_cast<FileSizeT>(size)));
+    if (unlikely(file->read(data, size) != size)) {
+      throw std::runtime_error("Zip file is truncated");
+    }
+    left -= static_cast<FileSizeT>(size);
+    return size;
+  }
+
+private:
+  std::unique_ptr<InputFile> file;
+  FileSizeT left;
+};
+
 // Reads a file in a zip, and checks it like unzip would
 class ZipSource : public DataSource {
 public:
-  // The input has to be at the beginning of the data already
-  ZipSource(std::unique_ptr<InputFile> input, const ZipEntry &entry,
+  // The input is the data as it is in the zip
+  ZipSource(std::unique_ptr<DataSource> data, const ZipEntry &entry,
             std::string name)
-      : input(std::move(input)), entry(entry), name(std::move(name)),
-        left(entry.compressed_size) {
-    if (entry.method == ZipEntry::kDeflated) {
-      compressed.resize(IO_BUFFER_SIZE);
+      : entry(entry), name(std::move(name)) {
+    if (entry.method == ZipEntry::kStored) {
+      stored = std::move(data);
+    } else {
+      deflated = std::make_unique<ReadAhead>(std::move(data));
       // Negative means that there's no zlib header
       if (unlikely(inflateInit2(&stream, -MAX_WBITS) != Z_OK)) {
         throw std::bad_alloc();
@@ -842,7 +974,7 @@ public:
   size_t read(uint8_t *data, size_t size) override {
     const size_t done = entry.method == ZipEntry::kDeflated
                             ? readDeflated(data, size)
-                            : readStored(data, size);
+                            : stored->read(data, size);
     crc = crc32_z(crc, data, done);
     total += static_cast<FileSizeT>(done);
     if (unlikely(total > entry.size)) {
@@ -866,23 +998,14 @@ private:
     throw std::runtime_error(name + " is corrupted in the zip file");
   }
 
-  size_t readStored(uint8_t *data, size_t size) {
-    size = static_cast<size_t>(std::min(left, static_cast<FileSizeT>(size)));
-    if (unlikely(input->read(data, size) != size)) {
-      corrupted();
-    }
-    left -= static_cast<FileSizeT>(size);
-    return size;
-  }
-
   size_t readDeflated(uint8_t *data, size_t size) {
     stream.next_out = data;
     stream.avail_out = static_cast<uInt>(size);
     while (stream.avail_out > 0 && !ended) {
       if (stream.avail_in == 0) {
-        stream.next_in = compressed.data();
-        stream.avail_in =
-            static_cast<uInt>(readStored(compressed.data(), compressed.size()));
+        const auto chunk = deflated->next();
+        stream.next_in = const_cast<Bytef *>(chunk.data);
+        stream.avail_in = static_cast<uInt>(chunk.size);
       }
       // Running out of input too early is an error here too, Z_BUF_ERROR
       const int ret = inflate(&stream, Z_NO_FLUSH);
@@ -894,15 +1017,15 @@ private:
     return size - stream.avail_out;
   }
 
-  std::unique_ptr<InputFile> input;
+  // Only one of them is set
+  std::unique_ptr<DataSource> stored;
+  std::unique_ptr<ReadAhead> deflated;
   ZipEntry entry;
   std::string name;
-  FileSizeT left;
   FileSizeT total = 0;
   uLong crc = 0;
   z_stream stream{};
   bool ended = false;
-  std::vector<uint8_t> compressed;
 };
 
 // Gives access to the files in a zip without extracting them
@@ -953,7 +1076,9 @@ public:
       corrupted();
     }
     file->seek(data);
-    return std::make_unique<ZipSource>(std::move(file), entry, name);
+    return std::make_unique<ZipSource>(
+        std::make_unique<FileSlice>(std::move(file), entry.compressed_size),
+        entry, name);
   }
 
   // Get a whole file at once, for small ones
