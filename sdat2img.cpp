@@ -43,8 +43,15 @@
 #include <brotli/decode.h>
 #endif
 
-#ifdef HAVE_ZLIB
+// zlib-ng is about twice as fast. Its native API is the same, plus a prefix.
+#ifdef HAVE_ZLIB_NG
+#include <zlib-ng.h>
+#define ZLIB(name) zng_##name
+using ZlibStream = zng_stream;
+#elif defined(HAVE_ZLIB)
 #include <zlib.h>
+#define ZLIB(name) name
+using ZlibStream = z_stream;
 #endif
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -958,14 +965,14 @@ public:
     } else {
       deflated = std::make_unique<ReadAhead>(std::move(data));
       // Negative means that there's no zlib header
-      if (unlikely(inflateInit2(&stream, -MAX_WBITS) != Z_OK)) {
+      if (unlikely(ZLIB(inflateInit2)(&stream, -MAX_WBITS) != Z_OK)) {
         throw std::bad_alloc();
       }
     }
   }
   ~ZipSource() override {
     if (entry.method == ZipEntry::kDeflated) {
-      inflateEnd(&stream);
+      ZLIB(inflateEnd)(&stream);
     }
   }
   ZipSource(const ZipSource &) = delete;
@@ -975,7 +982,7 @@ public:
     const size_t done = entry.method == ZipEntry::kDeflated
                             ? readDeflated(data, size)
                             : stored->read(data, size);
-    crc = crc32_z(crc, data, done);
+    crc = static_cast<uint32_t>(ZLIB(crc32_z)(crc, data, done));
     total += static_cast<FileSizeT>(done);
     if (unlikely(total > entry.size)) {
       corrupted();
@@ -1000,15 +1007,15 @@ private:
 
   size_t readDeflated(uint8_t *data, size_t size) {
     stream.next_out = data;
-    stream.avail_out = static_cast<uInt>(size);
+    stream.avail_out = static_cast<uint32_t>(size);
     while (stream.avail_out > 0 && !ended) {
       if (stream.avail_in == 0) {
         const auto chunk = deflated->next();
-        stream.next_in = const_cast<Bytef *>(chunk.data);
-        stream.avail_in = static_cast<uInt>(chunk.size);
+        stream.next_in = const_cast<uint8_t *>(chunk.data);
+        stream.avail_in = static_cast<uint32_t>(chunk.size);
       }
       // Running out of input too early is an error here too, Z_BUF_ERROR
-      const int ret = inflate(&stream, Z_NO_FLUSH);
+      const int ret = ZLIB(inflate)(&stream, Z_NO_FLUSH);
       if (unlikely(ret != Z_OK && ret != Z_STREAM_END)) {
         corrupted();
       }
@@ -1023,8 +1030,8 @@ private:
   ZipEntry entry;
   std::string name;
   FileSizeT total = 0;
-  uLong crc = 0;
-  z_stream stream{};
+  uint32_t crc = 0;
+  ZlibStream stream{};
   bool ended = false;
 };
 
