@@ -109,15 +109,17 @@ impl TransferList {
             .unwrap_or(0)
     }
     
-    fn for_each_command<F>(&self, mut callback: F)
+    // Stops at the first error
+    fn for_each_command<F>(&self, mut callback: F) -> io::Result<()>
     where
-        F: FnMut(&Command, &ByteSegments),
+        F: FnMut(&Command, &ByteSegments) -> io::Result<()>,
     {
         for (cmd, segments) in &self.commands {
             for segment in segments {
-                callback(cmd, segment);
+                callback(cmd, segment)?;
             }
         }
+        Ok(())
     }
 }
 
@@ -172,6 +174,23 @@ fn usage(exe: &str) -> ! {
     std::process::exit(1);
 }
 
+fn write_image(transfer_list: &TransferList, input: &mut File, output: File) -> io::Result<()> {
+    let mut output = BufWriter::with_capacity(BUFFER_SIZE, output);
+
+    let max_file_size = transfer_list.max() * BLOCK_SIZE;
+    println!("New file size: {} bytes", max_file_size);
+
+    transfer_list.for_each_command(|cmd, seg| match cmd {
+        Command::New => seg.write_to_file(input, &mut output),
+        _ => {
+            println!("Skipping command {:?}", cmd);
+            Ok(())
+        }
+    })?;
+
+    output.into_inner()?.set_len(max_file_size as u64)
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().collect();
     if args.len() != 4 && args.len() != 3 {
@@ -224,23 +243,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         fs::remove_file(&output_img)?;
     }
     
-    let mut output = BufWriter::with_capacity(BUFFER_SIZE, File::create(&output_img)?);
-    
-    let max_file_size = transfer_list.max() * BLOCK_SIZE;
-    println!("New file size: {} bytes", max_file_size);
-    
-    transfer_list.for_each_command(|cmd, seg| match cmd {
-        Command::New => {
-            if let Err(e) = seg.write_to_file(&mut input_dat, &mut output) {
-                eprintln!("Error writing to file: {}", e);
-            }
-        }
-        _ => {
-            println!("Skipping command {:?}", cmd);
-        }
-    });
-    
-    output.into_inner()?.set_len(max_file_size as u64)?;
+    let output = File::create(&output_img)?;
+    if let Err(e) = write_image(&transfer_list, &mut input_dat, output) {
+        // Don't leave a broken image behind
+        let _ = fs::remove_file(&output_img);
+        return Err(e.into());
+    }
     println!("Done! Output image: {}", output_img.display());
     
     Ok(())
