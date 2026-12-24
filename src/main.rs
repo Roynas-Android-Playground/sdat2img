@@ -3,11 +3,12 @@ use std::env;
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const DEFAULT_OUTPUT: &str = "system.img";
 const BLOCK_SIZE: usize = 4096;
+const BUFFER_SIZE: usize = 4 * 1024 * 1024;
 
 type FileSizeT = usize;
 
@@ -24,17 +25,18 @@ struct ByteSegments {
     end: FileSizeT,
 }
 
-impl ByteSegments {fn write_to_file(&self, input: &mut dyn Read, output: &mut File) -> io::Result<()> {
+impl ByteSegments {fn write_to_file(&self, input: &mut File, output: &mut BufWriter<File>) -> io::Result<()> {
     let block_count = self.end - self.begin;
     println!("Copying {} blocks into position {}...", block_count, self.begin);
     
     // Seek to the correct position in the output file
     output.seek(SeekFrom::Start((self.begin * BLOCK_SIZE) as u64))?;
 
-    for _ in 0..block_count {
-        let mut buffer = vec![0u8; BLOCK_SIZE];
-        input.read_exact(&mut buffer)?;
-        output.write_all(&buffer)?;
+    // On Linux, this is copy_file_range(), which btrfs and XFS turn into a reflink.
+    // Everywhere else, it goes through the buffer of the BufWriter.
+    let size = (block_count * BLOCK_SIZE) as u64;
+    if io::copy(&mut input.take(size), output)? != size {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "New data file is truncated"));
     }
     
     Ok(())
@@ -107,15 +109,17 @@ impl TransferList {
             .unwrap_or(0)
     }
     
-    fn for_each_command<F>(&self, mut callback: F)
+    // Stops at the first error
+    fn for_each_command<F>(&self, mut callback: F) -> io::Result<()>
     where
-        F: FnMut(&Command, &ByteSegments),
+        F: FnMut(&Command, &ByteSegments) -> io::Result<()>,
     {
         for (cmd, segments) in &self.commands {
             for segment in segments {
-                callback(cmd, segment);
+                callback(cmd, segment)?;
             }
         }
+        Ok(())
     }
 }
 
@@ -170,6 +174,23 @@ fn usage(exe: &str) -> ! {
     std::process::exit(1);
 }
 
+fn write_image(transfer_list: &TransferList, input: &mut File, output: File) -> io::Result<()> {
+    let mut output = BufWriter::with_capacity(BUFFER_SIZE, output);
+
+    let max_file_size = transfer_list.max() * BLOCK_SIZE;
+    println!("New file size: {} bytes", max_file_size);
+
+    transfer_list.for_each_command(|cmd, seg| match cmd {
+        Command::New => seg.write_to_file(input, &mut output),
+        _ => {
+            println!("Skipping command {:?}", cmd);
+            Ok(())
+        }
+    })?;
+
+    output.into_inner()?.set_len(max_file_size as u64)
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().collect();
     if args.len() != 4 && args.len() != 3 {
@@ -203,6 +224,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     
     let transfer_list = TransferList::parse(&transfer_list_file)?;
+    // Before touching the output, in case it is missing
+    let mut input_dat = File::open(&new_dat_file)?;
     
     if output_img.exists() {
         eprintln!("Error: The output file {} already exists.", output_img.display());
@@ -220,24 +243,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         fs::remove_file(&output_img)?;
     }
     
-    let mut output = File::create(&output_img)?;
-    let mut input_dat = File::open(&new_dat_file)?;
-    
-    let max_file_size = transfer_list.max() * BLOCK_SIZE;
-    println!("New file size: {} bytes", max_file_size);
-    
-    transfer_list.for_each_command(|cmd, seg| match cmd {
-        Command::New => {
-            if let Err(e) = seg.write_to_file(&mut input_dat, &mut output) {
-                eprintln!("Error writing to file: {}", e);
-            }
-        }
-        _ => {
-            println!("Skipping command {:?}", cmd);
-        }
-    });
-    
-    output.set_len(max_file_size as u64)?;
+    let output = File::create(&output_img)?;
+    if let Err(e) = write_image(&transfer_list, &mut input_dat, output) {
+        // Don't leave a broken image behind
+        let _ = fs::remove_file(&output_img);
+        return Err(e.into());
+    }
     println!("Done! Output image: {}", output_img.display());
     
     Ok(())
