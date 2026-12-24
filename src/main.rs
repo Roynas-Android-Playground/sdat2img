@@ -3,11 +3,12 @@ use std::env;
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const DEFAULT_OUTPUT: &str = "system.img";
 const BLOCK_SIZE: usize = 4096;
+const BUFFER_SIZE: usize = 4 * 1024 * 1024;
 
 type FileSizeT = usize;
 
@@ -24,17 +25,18 @@ struct ByteSegments {
     end: FileSizeT,
 }
 
-impl ByteSegments {fn write_to_file(&self, input: &mut dyn Read, output: &mut File) -> io::Result<()> {
+impl ByteSegments {fn write_to_file(&self, input: &mut File, output: &mut BufWriter<File>) -> io::Result<()> {
     let block_count = self.end - self.begin;
     println!("Copying {} blocks into position {}...", block_count, self.begin);
     
     // Seek to the correct position in the output file
     output.seek(SeekFrom::Start((self.begin * BLOCK_SIZE) as u64))?;
 
-    for _ in 0..block_count {
-        let mut buffer = vec![0u8; BLOCK_SIZE];
-        input.read_exact(&mut buffer)?;
-        output.write_all(&buffer)?;
+    // On Linux, this is copy_file_range(), which btrfs and XFS turn into a reflink.
+    // Everywhere else, it goes through the buffer of the BufWriter.
+    let size = (block_count * BLOCK_SIZE) as u64;
+    if io::copy(&mut input.take(size), output)? != size {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "New data file is truncated"));
     }
     
     Ok(())
@@ -203,6 +205,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     
     let transfer_list = TransferList::parse(&transfer_list_file)?;
+    // Before touching the output, in case it is missing
+    let mut input_dat = File::open(&new_dat_file)?;
     
     if output_img.exists() {
         eprintln!("Error: The output file {} already exists.", output_img.display());
@@ -220,8 +224,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         fs::remove_file(&output_img)?;
     }
     
-    let mut output = File::create(&output_img)?;
-    let mut input_dat = File::open(&new_dat_file)?;
+    let mut output = BufWriter::with_capacity(BUFFER_SIZE, File::create(&output_img)?);
     
     let max_file_size = transfer_list.max() * BLOCK_SIZE;
     println!("New file size: {} bytes", max_file_size);
@@ -237,7 +240,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     });
     
-    output.set_len(max_file_size as u64)?;
+    output.into_inner()?.set_len(max_file_size as u64)?;
     println!("Done! Output image: {}", output_img.display());
     
     Ok(())
