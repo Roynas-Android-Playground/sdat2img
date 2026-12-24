@@ -1292,16 +1292,23 @@ private:
   FileSizeT image_size = 0;
 };
 
+// The name becomes a part of the output path, and a zip can have anything in
+// it. Control characters include NUL, which would cut the path short.
+bool isSafeName(const std::string &name) {
+  return std::none_of(name.begin(), name.end(), [](unsigned char c) {
+    return c < 0x20 || c == 0x7F || c == '/' || c == '\\' || c == ':';
+  });
+}
+
 // Names of the partitions which have a transfer list among the files
 std::set<std::string> findPartitions(const std::vector<std::string> &files) {
   constexpr std::string_view kSuffix = ".transfer.list";
   std::set<std::string> names;
   for (const auto &file : files) {
-    // The name becomes a part of the output path, and a zip can have anything
     if (file.size() > kSuffix.size() &&
         file.compare(file.size() - kSuffix.size(), kSuffix.size(), kSuffix) ==
             0 &&
-        file.find_first_of("/\\:") == std::string::npos) {
+        isSafeName(file)) {
       names.emplace(file.substr(0, file.size() - kSuffix.size()));
     }
   }
