@@ -49,6 +49,13 @@ if (Brotli_FOUND)
     target_link_libraries(${EXECUTABLE_NAME} Brotli::decoder)
 endif()
 
+# Find zlib for reading a ROM zip directly
+find_package(ZLIB)
+if (ZLIB_FOUND)
+    target_compile_definitions(${EXECUTABLE_NAME} PRIVATE HAVE_ZLIB)
+    target_link_libraries(${EXECUTABLE_NAME} ZLIB::ZLIB)
+endif()
+
 include(CheckIPOSupported)
 check_ipo_supported(RESULT LTO_SUPPORTED OUTPUT LTO_ERROR)
 

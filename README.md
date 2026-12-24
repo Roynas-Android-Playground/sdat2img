@@ -6,6 +6,8 @@ This is a C++ equivalent of the original sdat2img tool, which was originally wri
 ## Requirements
 This project uses `libbrotli` to enable inline brotli decompression. Please ensure that `libbrotli-dev` is installed on your system to build the project (Recommended).
 
+`zlib` is needed to read ROM zips directly. Likewise, install `zlib1g-dev` for that.
+
 ## Build
 Quite straightforward as it uses CMake.
 
@@ -33,6 +35,13 @@ Or for even lazier people, every partition at once:
 ```
 Each partition gets its own thread, and is written to `<directory/to/extracted>/<partition_name>.img`. Without names, it converts every `*.transfer.list` it finds.
 
+And there's no need to extract the ROM zip. Give it in place of the directory:
+```
+./sdat2img <rom.zip> [partition_name,partition_name,...]
+./sdat2img <rom.zip> <partition_name> <out_filename.img>
+```
+The images are written next to the zip, unless an output path is given. What it reads is checked against the CRCs in the zip, same as `unzip`.
+
 ## Example
 This is a simple example on a Linux system: 
 ```
@@ -50,6 +59,12 @@ Where LineageExtracted/ contains `system.new.dat(.br)` `system.transfer.list` an
 
 ```
 ~$ ./sdat2img LineageExtracted/ system,vendor,product
+```
+
+- OR
+
+```
+~$ ./sdat2img lineage.zip
 ```
 
 ## Performance and comparison with Python implementation
