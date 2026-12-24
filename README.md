@@ -80,7 +80,7 @@ Tested with a real ROM, DerpFest 16.2 (Android 16) for the Galaxy A30. Its `syst
 | `unzip` | 5.9s | - |
 | `brotli -d` | 9.1s | - |
 | `sdat2img` | 4.9s | 8.9s |
-| **Total** | **19.8s** | **8.9s (Around x2.2 faster)** |
+| **Total** | **19.9s** | **8.9s (Around x2.2 faster)** |
 
 The C++ version needs no space for the extracted files either.
 
